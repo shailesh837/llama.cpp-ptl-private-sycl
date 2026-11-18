@@ -16783,6 +16783,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, true));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 512, 1, 3, false, 4, false));
 
+    // shapes of an 82,000-token context with the sparse attention of Qwen3.8 / Qwen4 (pooled keys, 4 indexer heads)
+    for (int nb : { 6, 2048 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 20672, nb, 1, 1, GGML_TYPE_F32));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 20672, nb, 1, 1, GGML_TYPE_F16));
+    }
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 128, 98304, 20672, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 128, 98304, 20672, 1, 1, false));
+
     // lightning_indexer
     for (int kv : { 256, 4096, 65536 }) {
         for (int bs : { 1, 512, 2048 }) {

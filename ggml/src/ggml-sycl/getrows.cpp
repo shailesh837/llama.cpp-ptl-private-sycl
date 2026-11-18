@@ -15,6 +15,10 @@
 #include "dequantize.hpp"
 #include "getrows.hpp"
 
+#include <cstdint>
+#include <cstdlib>
+#include <type_traits>
+
 
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static void k_get_rows(
@@ -380,11 +384,98 @@ static void get_rows_sycl_f32(ggml_backend_sycl_context & ctx, const ggml_tensor
     GGML_UNUSED(ctx);
 }
 
+// GGML_SYCL_GETROWS_WIDE=1: rows of F16 or F32 values gathered into F32 in pieces of 16 values per
+// work item, read and written as 64-bit words. The kernel below handles one value per work item
+// (an index load, a value load and a store each), which is slow for wide rows: the pooled indexer
+// keys are gathered that way for every layer and step (20,000 rows of 128 values at 82k tokens).
+// Returns false when the shape or the alignment does not fit; the caller then takes the kernel below.
+static int get_rows_wide_mode(void) {
+    static const int mode = [] {
+        const char * e = getenv("GGML_SYCL_GETROWS_WIDE");
+        return e ? atoi(e) : 0;
+    }();
+    return mode;
+}
+
+template <typename src0_t>
+static bool get_rows_sycl_wide_f32(const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
+                                   const src0_t *src0_dd, const int32_t *src1_dd, float *dst_dd,
+                                   queue_ptr stream) {
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    constexpr int64_t SEG = 16; // values per work item
+
+    if (ne00 < SEG || ne00 % SEG != 0) {
+        return false;
+    }
+    if (((uintptr_t) src0_dd) % 8 != 0 || ((uintptr_t) dst_dd) % 8 != 0 ||
+        nb01 % 8 != 0 || nb02 % 8 != 0 || nb03 % 8 != 0 ||
+        nb1 % 8 != 0 || nb2 % 8 != 0 || nb3 % 8 != 0) {
+        return false;
+    }
+
+    const size_t s1 = nb1 / sizeof(float);
+    const size_t s2 = nb2 / sizeof(float);
+    const size_t s3 = nb3 / sizeof(float);
+
+    const size_t s10 = nb10 / sizeof(int32_t);
+    const size_t s11 = nb11 / sizeof(int32_t);
+    const size_t s12 = nb12 / sizeof(int32_t);
+
+    const int64_t n_seg  = ne00 / SEG;
+    const int64_t n_rows = ne10 * ne11 * ne12;
+    const bool src_half  = sizeof(src0_t) == 2;
+
+    stream->parallel_for(
+        sycl::range<1>((size_t) (n_rows * n_seg)),
+        [=](sycl::id<1> id) {
+            const int64_t gid = (int64_t) id[0];
+            const int64_t seg = gid % n_seg;
+            const int64_t r   = gid / n_seg;
+            const int64_t i10 = r % ne10;
+            const int64_t i11 = (r / ne10) % ne11;
+            const int64_t i12 = r / (ne10 * ne11);
+
+            const int32_t i01 = src1_dd[i10*s10 + i11*s11 + i12*s12];
+
+            const char * src_row = (const char *) src0_dd + i01*nb01 + i11*nb02 + i12*nb03;
+            uint64_t *   out     = (uint64_t *) (dst_dd + i10*s1 + i11*s2 + i12*s3 + seg*SEG);
+
+            if (src_half) {
+                const uint64_t * in = (const uint64_t *) src_row + seg*(SEG/4);
+#pragma unroll
+                for (int j = 0; j < SEG/4; ++j) {
+                    const uint64_t v = in[j];
+                    const float f0 = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) (v      )));
+                    const float f1 = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) (v >> 16)));
+                    const float f2 = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) (v >> 32)));
+                    const float f3 = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) (v >> 48)));
+                    out[2*j + 0] = (uint64_t) sycl::bit_cast<uint32_t>(f0) | ((uint64_t) sycl::bit_cast<uint32_t>(f1) << 32);
+                    out[2*j + 1] = (uint64_t) sycl::bit_cast<uint32_t>(f2) | ((uint64_t) sycl::bit_cast<uint32_t>(f3) << 32);
+                }
+            } else {
+                const uint64_t * in = (const uint64_t *) src_row + seg*(SEG/2);
+#pragma unroll
+                for (int j = 0; j < SEG/2; ++j) {
+                    out[j] = in[j];
+                }
+            }
+        });
+
+    return true;
+}
+
 template <typename src0_t, typename dst_t>
 static void get_rows_sycl_float(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                 const ggml_tensor *src1, ggml_tensor *dst,
                                 const src0_t *src0_dd, const int32_t *src1_dd,
                                 dst_t *dst_dd, queue_ptr stream) {
+
+    if constexpr (std::is_same_v<dst_t, float> && (std::is_same_v<src0_t, sycl::half> || std::is_same_v<src0_t, float>)) {
+        if (get_rows_wide_mode() != 0 && get_rows_sycl_wide_f32(src0, src1, dst, src0_dd, src1_dd, dst_dd, stream)) {
+            return;
+        }
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS
 

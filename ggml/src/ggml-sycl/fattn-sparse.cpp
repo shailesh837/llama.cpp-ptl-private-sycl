@@ -68,6 +68,45 @@ static void sparse_fa_gather_rows(sycl::queue * stream,
                                   const int64_t n_kv_g,
                                   const int64_t n_head) {
     GGML_ASSERT(row_size % sizeof(uint32_t) == 0);
+
+    // GGML_SYCL_SPARSE_FA_WIDE=1: 64 bytes per work item as eight 64-bit words, instead of one
+    // 32-bit word per work item (each of which loads the count and the index again). Same bytes.
+    static const bool wide = getenv("GGML_SYCL_SPARSE_FA_WIDE") && atoi(getenv("GGML_SYCL_SPARSE_FA_WIDE")) != 0;
+    constexpr size_t SEG_BYTES = 64;
+    if (wide && row_size % SEG_BYTES == 0 && src_nb1 % 8 == 0 && src_nb2 % 8 == 0 &&
+        ((uintptr_t) src) % 8 == 0 && ((uintptr_t) dst) % 8 == 0) {
+        const size_t segs = row_size / SEG_BYTES;
+
+        stream->parallel_for(
+            sycl::range<3>((size_t) n_head, (size_t) n_kv_g, segs),
+            [=](sycl::id<3> id) {
+                const int64_t h    = (int64_t) id[0];
+                const int64_t slot = (int64_t) id[1];
+                const size_t  s    = id[2];
+
+                uint64_t * dst_seg =
+                    (uint64_t *) (dst + ((size_t) (h * n_kv_g + slot)) * row_size + s * SEG_BYTES);
+
+                const int64_t cnt = *count;
+                if (slot >= cnt) {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        dst_seg[j] = 0;
+                    }
+                    return;
+                }
+
+                const uint64_t * src_seg =
+                    (const uint64_t *) (src + (size_t) indices[slot] * src_nb1 +
+                                        (size_t) h * src_nb2 + s * SEG_BYTES);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    dst_seg[j] = src_seg[j];
+                }
+            });
+        return;
+    }
+
     const size_t words = row_size / sizeof(uint32_t);
 
     stream->parallel_for(
