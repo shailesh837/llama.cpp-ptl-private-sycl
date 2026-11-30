@@ -4074,7 +4074,7 @@ static void mul_mat_vec_q2v2_moe_shared(const void * __restrict__ vx_base, const
 // GGML_SYCL_MMID_SHARED_V2=1 (26 Nov): the same kernel with a cheaper setup. The sub-group scans all routed ids
 // at once (one load per lane and step instead of a serial loop per work-group) and the members are kept as a bit mask
 // plus 4-bit slot numbers instead of pointer arrays (fewer registers). Arithmetic and its order are unchanged:
-// results are bitwise equal to mul_mat_vec_q2v2_moe_shared (claude/q2bench_sh.cpp, 25.6 M values compared).
+// results are bitwise equal to mul_mat_vec_q2v2_moe_shared (25.6 M values compared in a standalone benchmark).
 // Needs n_used <= 16.
 template <int LPR>
 static void mul_mat_vec_q2v2_moe_shared2(const void * __restrict__ vx_base, const void * __restrict__ vy_base,

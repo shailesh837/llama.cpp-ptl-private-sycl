@@ -57,9 +57,10 @@ if [ "$NEW" = 1 ]; then
     export GGML_SYCL_XMX_Q2_0=1 GGML_SYCL_DYNAMIC_PRECISION=BF16 GGML_SYCL_DNNL_FPMATH=bf16
     export GGML_SYCL_SPARSE_FA=1 GGML_SYCL_SPARSE_FA_ROWS=8 GGML_SYCL_FA_SKIP_MASKED=1
     # GGML_SYCL_XMX_PTL=1           MTP verify (2..8 rows) of the dense K-quant weights on the XMX units (Xe3)
-    # LLAMA_MTP_SHORTLIST=<file>     the MTP drafter computes logits only for the listed tokens (lossless)
     export GGML_SYCL_XMX_PTL=1
-    export LLAMA_MTP_SHORTLIST=${SHORTLIST:-$ROOT/scripts/ptl/mtp-shortlist-plc-96k.txt}
+    # SHORTLIST=<file> (optional): a token-id list made with scripts/ptl/make-shortlist.py; without it the
+    # drafter computes all 248k logits (about 2 ms more per drafted token)
+    if [ -n "${SHORTLIST:-}" ]; then export LLAMA_MTP_SHORTLIST=$SHORTLIST; fi
     # 12 Nov (KERN=0 turns these off):
     # GGML_SYCL_MMID_SHARED=1        Q2_0 experts of all MTP verify rows in one launch, a repeated expert read once
     # GGML_SYCL_TINY_FUSE=15         merged tiny kernels (unary chains, add runs, copy runs) + leaner conv-state concat/copy

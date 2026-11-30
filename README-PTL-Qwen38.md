@@ -2,7 +2,7 @@
 
 This fork runs Qwen3.8-Flash-Next (Q2_0, 177B MoE) with MTP speculative decoding on the Arc B390 iGPU of Panther Lake. Upstream base: tag `b11836` (commit `f5027fb21`). Branch: `ptl-qwen38`.
 
-## Results (PTL368H, 61 GiB LPDDR5X-8533)
+## Results (Core Ultra X7 368H, Arc B390, 61 GiB LPDDR5X-8533)
 
 Decode (generation) speed as reported by the server.
 
@@ -18,7 +18,7 @@ Decode (generation) speed as reported by the server.
 | 13 Nov: + drafter FFN only for output rows, lazy recurrent-state snapshots | 51.0 over Agents4PLC | 66.7 % (67.5 %) |
 | 14 Nov: + MTP drafts of up to 7 tokens on confident stretches | 53.3 over Agents4PLC | 66.7 % (67.5 %) |
 
-From 15 Nov the work runs on a second Panther Lake machine (IMU-LAB1-PTL96GB-CLEAN-SUT: Core Ultra X7 358H, Arc B390, 61 GiB, memory 92-100 GB/s against 110 GB/s on PTL368H), and Agents4PLC uses prompt v3 with a compile-repair loop (up to 3 repairs, thinking off, temperature 0):
+From 15 Nov the work runs on a second Panther Lake machine (Core Ultra X7 358H, Arc B390, 61 GiB, memory 92-100 GB/s against 110 GB/s on the first machine), and Agents4PLC uses prompt v3 with a compile-repair loop (up to 3 repairs, thinking off, temperature 0):
 
 | Setup (second machine) | Decode tok/s | Agents4PLC strict |
 |---|---|---|
@@ -27,13 +27,13 @@ From 15 Nov the work runs on a second Panther Lake machine (IMU-LAB1-PTL96GB-CLE
 
 The 26 Nov change gives the same results bit for bit as the 12 Nov shared kernel; in an interleaved A/B on six Agents4PLC tasks it was +5.9 % (55.9 vs 52.8 tok/s, equal draft acceptance). The first request after a server start decodes slower (37-50 tok/s); without it the six tasks run at 58-59 tok/s.
 
-Agent-style requests (opencode-like CODESYS prompts, thinking on, reasoning effort medium, temperature 1.0): 25.4 tok/s with the 8 Nov setup, 28.5 with the 11 Nov parts, 35.0 with the 12 Nov parts, 40.0 with `UR_L0_USE_DRIVER_INORDER_LISTS=1`, 41.0 with the 13 Nov state-read and conv-state kernels, **43.7 with the drafter and lazy-snapshot changes** (start script default).
+Agent-style requests (opencode-like PLC (IEC 61131-3) prompts, thinking on, reasoning effort medium, temperature 1.0): 25.4 tok/s with the 8 Nov setup, 28.5 with the 11 Nov parts, 35.0 with the 12 Nov parts, 40.0 with `UR_L0_USE_DRIVER_INORDER_LISTS=1`, 41.0 with the 13 Nov state-read and conv-state kernels, **43.7 with the drafter and lazy-snapshot changes** (start script default).
 
-Six test requests of the NUC A/B script (thinking off), 8 Nov setup -> all parts -> + in-order lists: 28.2 -> 39.6 -> 45.6 tok/s (file rewrite 64.5).
+Six test requests of an A/B script (thinking off), 8 Nov setup -> all parts -> + in-order lists: 28.2 -> 39.6 -> 45.6 tok/s (file rewrite 64.5).
 
 Accuracy differences of 1-2 tasks are within run-to-run variation (5 tasks better, 3 worse than upstream in the 8 Nov run); the output text is not deterministic between runs even at temperature 0.
 
-Long contexts (opencode-style CODESYS sessions), synthetic ST prompt, MTP, 8 Nov setup:
+Long contexts (opencode-style PLC coding sessions), synthetic ST prompt, MTP, 8 Nov setup:
 
 | Prompt | Prefill tok/s | Decode tok/s (without sparse attention) |
 |---|---|---|
@@ -58,7 +58,7 @@ Every change is behind an environment variable and is off by default. Without th
 | `GGML_SYCL_DNNL_FPMATH=bf16` | `ggml/src/ggml-sycl/gemm.hpp` | Prefill: oneDNN f32 GEMMs use bf16 math on the XMX units (f32 accumulate), ~1.4x. |
 | `GGML_SYCL_SPARSE_FA=1`, `GGML_SYCL_SPARSE_FA_ROWS=8` | `ggml/src/ggml-sycl/fattn-sparse.cpp` | Decode: attention runs only over the KV cells the sparse indexer picked (2048 per token) instead of the whole context. `SPARSE_FA` existed for single-token decode; `SPARSE_FA_ROWS` extends it to the MTP verify rows (union of their cells). Needs `GGML_SYCL_FA_SKIP_MASKED=1`. |
 | `GGML_SYCL_XMX_PTL=1` | `ggml/src/ggml-sycl/common.hpp` | Decode with MTP: the existing XMX (DPAS) mat-vec for Q2_K..Q8_0 with 2..80 columns, so far enabled only for Xe2 (BMG, LNL), also runs on Xe3 (Panther Lake, Wildcat Lake). The MTP verify step (6 rows) of a dense K-quant weight then costs 1.05-1.16x one row instead of 1.3-3.6x (Q3_K 337 -> 113 us). One column stays on the ESIMD mat-vec. |
-| `LLAMA_MTP_SHORTLIST=<file>` | `src/llama-model.cpp`, `src/llama-model.h`, `src/models/qwen4exp.cpp` | The MTP drafter computes logits only for the token ids listed in the file: at load, the matching rows of its output head (Q4_0, 248k x 2560, 358 MB, ~3.2 ms per drafted token) are copied into a smaller matrix; the draft graph writes those logits into a full-vocabulary row whose other entries are -inf. Lossless: the target model verifies every drafted token, and a token outside the list only ends a draft early. `scripts/ptl/mtp-shortlist-plc-96k.txt` (98,304 tokens, 1.3 ms per draft) covers 99.9 % of the tokens of held-out Agents4PLC answers. A smaller list is faster but must cover the domain vocabulary: a 32k list without PLC words covered 95 % and lowered draft acceptance from 0.88 to 0.79. |
+| `LLAMA_MTP_SHORTLIST=<file>` | `src/llama-model.cpp`, `src/llama-model.h`, `src/models/qwen4exp.cpp` | The MTP drafter computes logits only for the token ids listed in the file: at load, the matching rows of its output head (Q4_0, 248k x 2560, 358 MB, ~3.2 ms per drafted token) are copied into a smaller matrix; the draft graph writes those logits into a full-vocabulary row whose other entries are -inf. Lossless: the target model verifies every drafted token, and a token outside the list only ends a draft early. The list is not part of the repository: build one from text of your own domain with `scripts/ptl/shortlist-count.py` and `scripts/ptl/make-shortlist.py`. The results above used a list of 98,304 tokens built from PLC text (1.3 ms per draft), which covered 99.9 % of the tokens of held-out Agents4PLC answers. A smaller list is faster but must cover the domain vocabulary: a 32k list without PLC words covered 95 % and lowered draft acceptance from 0.88 to 0.79. |
 | `GGML_SYCL_MMID_SHARED=1` | `ggml/src/ggml-sycl/mmvq.cpp`, `mmvq.hpp`, `ggml-sycl.cpp` | MTP verify of 2-8 rows: the Q2_0 experts of all rows in one launch instead of one quantize and one kernel launch per row; an expert picked by several rows is read and unpacked once (34 % of the experts of a 6-row verify are repeats). The repeats are found inside the kernel from the ids tensor, with no host read-back. Same values as the per-row path up to float rounding. `=2` also runs the per-row path and compares both (slow, debug). |
 | `GGML_SYCL_TINY_FUSE=15` | `ggml/src/ggml-sycl/ggml-sycl.cpp`, `concat.cpp` | Merges runs of tiny kernels in the graph loop (bit 1: unary chains, 2: add runs, 4: copy runs): 3,483 -> 2,569 launches per one-token step. Bit 8: leaner CONCAT and copy kernels for the conv state (no 64-bit divisions, one work-item per element), ~40 -> 11 us each, 36 x per step. |
 | `GGML_SYCL_GDN_STATE_DIRECT=1` | `ggml-sycl.cpp`, `gated_delta_net.cpp`, `.hpp` | The gated-delta-net kernel reads its recurrent state straight from the state cache instead of a 3 MB GET_ROWS copy per layer (36 per step). Same values (`=2` compares both). Together with bit 8: 3.1 ms less per MTP step, +2.9 %. |
@@ -179,7 +179,7 @@ export GGML_SYCL_Q2_0_FAST=1 GGML_SYCL_MMID_SMALL_BATCH=8 LLAMA_DIO_BOUNCE=1
 export GGML_SYCL_BF16_FAST=1 GGML_SYCL_TOP_K_MASK=1
 export GGML_SYCL_XMX_Q2_0=1 GGML_SYCL_DYNAMIC_PRECISION=BF16 GGML_SYCL_DNNL_FPMATH=bf16
 export GGML_SYCL_SPARSE_FA=1 GGML_SYCL_SPARSE_FA_ROWS=8 GGML_SYCL_FA_SKIP_MASKED=1
-export GGML_SYCL_XMX_PTL=1 LLAMA_MTP_SHORTLIST=scripts/ptl/mtp-shortlist-plc-96k.txt
+export GGML_SYCL_XMX_PTL=1 LLAMA_MTP_SHORTLIST=/path/to/shortlist.txt   # optional, see LLAMA_MTP_SHORTLIST above
 export GGML_SYCL_MMID_SHARED=1 GGML_SYCL_TINY_FUSE=15 LLAMA_QWEN4EXP_CONV_STATE_NOCONT=1 GGML_SYCL_GDN_STATE_DIRECT=1
 export UR_L0_USE_DRIVER_INORDER_LISTS=1
 export LLAMA_QWEN4EXP_MTP_CROP_FFN=1 GGML_SYCL_GDN_LAZY=1 LLAMA_SPEC_RS_SEQ_NGRAM=1 LLAMA_MTP_DRAFT_EXT=7,0.9
@@ -202,7 +202,7 @@ Notes:
 - `-c 65536` leaves ~14 GB of RAM free after the load on a 61 GiB machine. The model is served as `qwen38-flash-next-q2_0-mtp`.
 - Prompt processing: ~225 tok/s on long prompts (34k tokens in ~150 s). Follow-up turns reuse the cached prefix, so only new content (file reads, tool results) is processed.
 - `--reasoning-preserve` (the llama-server default) keeps earlier assistant turns in the history exactly as they were generated. With `--no-reasoning-preserve` the chat template drops the think block of every assistant turn before the last user message. In agent sessions (opencode, tool calls) the turns of the previous round were cached with their think block, so the next user message no longer matches the KV cache from the first assistant turn of that round, and all tool results since then are processed again (reported: 75-86 s instead of ~4 s per follow-up at long context). Plain chat, 5 follow-ups at 8-13k context: 160 tokens of prefill with preserve vs 245-1,209 without.
-- Thinking: the start script runs with thinking on and `--reasoning-effort medium` (`THINK=0` turns thinking off). The Qwen3.8 chat template defaults to `xhigh`; in an opencode benchmark on pick & place CODESYS tasks, medium gave better results than xhigh. Thinking text decodes slower than code (lower draft acceptance), so agent turns run at ~45 tok/s rather than the 53-58 of Agents4PLC (no thinking, temperature 0). Use the sampling defaults of the model (temperature 1.0, top-k 20, top-p 0.95, in the GGUF).
+- Thinking: the start script runs with thinking on and `--reasoning-effort medium` (`THINK=0` turns thinking off). The Qwen3.8 chat template defaults to `xhigh`; in an opencode benchmark on pick & place PLC tasks, medium gave better results than xhigh. Thinking text decodes slower than code (lower draft acceptance), so agent turns run at ~45 tok/s rather than the 53-58 of Agents4PLC (no thinking, temperature 0). Use the sampling defaults of the model (temperature 1.0, top-k 20, top-p 0.95, in the GGUF).
 - `-cram 0` turns off the host-RAM prompt cache, which grew 120-230 MB per request until 8 GB and pushed the machine into swap with `-c 65536`. SYCL graphs (`GGML_SYCL_ENABLE_GRAPH`) stay off: with MTP no graph is replayed and the graph cache grows ~110 MB per request.
 - Drafts: n-gram drafts of 3-7 tokens (text the model re-emits, e.g. a file rewrite) go before the MTP drafts, and MTP drafts are sampled (`probabilistic`). Keep the n-gram `n-max` at 7 or less: a verify of more than 8 rows leaves the 8-row fast paths (small-batch experts, 8-column mat-vec, sparse attention rows) and gets much slower. In the start script `SPEC=0` goes back to MTP only with greedy drafts, `KERN=0` turns off the three 12 Nov kernel switches.
 - `UR_L0_USE_DRIVER_INORDER_LISTS=1` (a oneAPI Unified Runtime setting, no code change): the Level Zero driver keeps the kernels of the in-order queue in order itself instead of the adapter tracking every launch. A decode step has ~2,600 small kernels, and the adapter's bookkeeping cost ~5 us each: 13 ms less per MTP step, +14 % decode. The newer adapter (`UR_LOADER_USE_LEVEL_ZERO_V2=1`) gave the same speed; the script keeps the adapter all other measurements used. `L0IO=0` turns it off.
