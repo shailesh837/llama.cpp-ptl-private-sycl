@@ -25,7 +25,7 @@ From 15 Nov the work runs on a second Panther Lake machine (Core Ultra X7 358H, 
 | 18 Nov: 14 Nov setup | - | 70.1 % |
 | **26 Nov: + faster setup of the shared verify kernel (`GGML_SYCL_MMID_SHARED_V2`, start script default)** | **58.1 over Agents4PLC** (66,688 tokens) | **70.1 %** (compile 105 first, 113 after repairs, of 117) |
 
-The 26 Nov change gives the same results bit for bit as the 12 Nov shared kernel; in an interleaved A/B on six Agents4PLC tasks it was +5.9 % (55.9 vs 52.8 tok/s, equal draft acceptance). The first request after a server start decodes slower (37-50 tok/s); without it the six tasks run at 58-59 tok/s.
+The 26 Nov change gives the same results bit for bit as the 12 Nov shared kernel; in an interleaved A/B on six Agents4PLC tasks with thinking off (long drafts, 6-7 rows per verify step) it was +5.9 % (55.9 vs 52.8 tok/s, equal draft acceptance). The gain depends on the number of rows per verify step: a second site measured about +3 % on similar requests and no gain on agent steps with thinking on (shorter drafts). The first request after a server start decodes slower (37-50 tok/s); without it the six tasks run at 58-59 tok/s.
 
 Agent-style requests (opencode-like PLC (IEC 61131-3) prompts, thinking on, reasoning effort medium, temperature 1.0): 25.4 tok/s with the 8 Nov setup, 28.5 with the 11 Nov parts, 35.0 with the 12 Nov parts, 40.0 with `UR_L0_USE_DRIVER_INORDER_LISTS=1`, 41.0 with the 13 Nov state-read and conv-state kernels, **43.7 with the drafter and lazy-snapshot changes** (start script default).
 
@@ -69,7 +69,7 @@ Every change is behind an environment variable and is off by default. Without th
 | `GGML_SYCL_GDN_LAZY=1` | `ggml/src/ggml-sycl/gated_delta_net.cpp`, `.hpp`, `ggml-sycl.cpp` | Rollback snapshots of the recurrent state as update terms. A verify step of n rows wrote n copies of every recurrent layer's state (3 MB x 36 layers per copy). Now slot 0 keeps the state before the step and a small stash keeps k, delta and exp(g) per token; the next step replays the tokens that were kept and writes one copy. Any other access to the state cache (tensor get/set/copy/memset, buffer clear, another graph node) first turns the cell back into snapshots. Same values: `=2` runs the snapshot kernel on a shadow cache and compares (8,444 checks, 0 differ). Needs `GGML_SYCL_GDN_STATE_DIRECT=1`. |
 | `LLAMA_SPEC_RS_SEQ_NGRAM=1` | `common/common.h` | The rollback depth (`n_rs_seq`) also covers the n-gram draft length (up to 8) instead of the MTP draft length only. Otherwise the server takes a state checkpoint before every n-gram draft longer than the MTP n-max, which reads all recurrent states back to the host. With the two switches above: 2.9 ms less per step, +2.1 %. |
 | `LLAMA_MTP_DRAFT_EXT="N,P"` | `common/speculative.cpp`, `common/common.h` | An MTP draft grows from `--spec-draft-n-max` (5) to N (7) tokens as long as every token drafted so far had a top probability of at least P (0.9). A flat n-max of 6 gave ~+1 %, because the extra draft is wasted on uncertain text; gating on confidence spends it only on sure stretches (boilerplate, declarations). The rollback depth follows N. Lossless (the target verifies every token). Thinking off: new code +9 %, full-code edit +13 %; Agents4PLC 51.0 -> 53.3 tok/s (4.80 -> 5.41 tokens per step). Keep N at 7 or less (8 verify rows). |
-| `GGML_SYCL_MMID_SHARED_V2=1` | `ggml/src/ggml-sycl/mmvq.cpp` | The `GGML_SYCL_MMID_SHARED` kernel with a cheaper setup: every work-group used to scan the routed ids serially to find out whether it owns its expert and which later rows share it, and kept eight pointer pairs per lane. Now the sub-group scans the ids together (one load per lane, `any_of` / `bit_or` reductions) and keeps the sharing rows as a bit mask and 4-bit slot numbers. Same arithmetic in the same order: bitwise equal to the old kernel (25.6 M values compared). Experts of an 8-row verify step 41.3 -> 36.5 ms; +5.9 % decode. Needs `GGML_SYCL_MMID_SHARED=1`. |
+| `GGML_SYCL_MMID_SHARED_V2=1` | `ggml/src/ggml-sycl/mmvq.cpp` | The `GGML_SYCL_MMID_SHARED` kernel with a cheaper setup: every work-group used to scan the routed ids serially to find out whether it owns its expert and which later rows share it, and kept eight pointer pairs per lane. Now the sub-group scans the ids together (one load per lane, `any_of` / `bit_or` reductions) and keeps the sharing rows as a bit mask and 4-bit slot numbers. Same arithmetic in the same order: bitwise equal to the old kernel (25.6 M values compared). Experts of an 8-row verify step 41.3 -> 36.5 ms; +5.9 % decode with thinking off (less with shorter drafts, see Results). Needs `GGML_SYCL_MMID_SHARED=1`. |
 | `GGML_SYCL_MMID_INPLACE=1`, `GGML_SYCL_MMID_MSPLIT=1`, `GGML_SYCL_MMID_PACKT=1` | `ggml/src/ggml-sycl/fused-gemm.cpp`, `ggml-sycl.cpp` | Prefill (17 Nov): the grouped XMX expert GEMM reads and writes rows in place through the row map (no gather/scatter), its sub-groups split M instead of K, and the B pack is a transpose through shared memory. Q2_0 experts at 2048 tokens 26.6 -> 18.3 ms (gate-up), 25.4 -> 17.4 ms (down); prompt 70 -> 229 tok/s on short prompts. KL divergence against the old path at run-to-run level. **Not in the start script**: one Agents4PLC run gave 63.2 % and the control run with the switches off is still open. `GGML_SYCL_MMID_NEW_FILE=<path>` applies the three only while the file exists; `GGML_SYCL_MMID_TIMING=1` prints stage times. |
 | `GGML_SYCL_FA_SKIP_MASKED=1` | `ggml/src/ggml-sycl/fattn-tile.hpp` | Flash attention skips KV tiles whose mask is -inf for every row of the block. |
 | (tests) | `tests/test-backend-ops.cpp` | Perf and eval cases for the model's shapes: Q2_0 experts 640x2560 / 2560x640 (512 experts / 10 used, 1-2048 tokens), BF16 hyper-connection shapes, sparse attention with 2-8 rows. |
@@ -96,10 +96,10 @@ sycl-ls          # should list a level_zero:gpu device (Intel Arc B390)
 
 ## 1. Get the code
 
-Option A, clone the fork (recommended):
+Option A, clone the private work repository (access on request, branch `ptl-qwen38`):
 
 ```bash
-git clone https://github.com/shailesh837/llama.cpp.git
+git clone https://github.com/shailesh837/llama.cpp-ptl-private-sycl.git llama.cpp
 cd llama.cpp
 git checkout ptl-qwen38
 ```
@@ -113,7 +113,7 @@ git checkout b11836
 git apply --check /path/to/qwen38-ptl.patch && git apply /path/to/qwen38-ptl.patch
 ```
 
-The patch file is `scripts/ptl/qwen38-ptl.patch` in the fork. It may not apply to newer upstream versions without changes.
+The patch file is `scripts/ptl/qwen38-ptl.patch` in the repository. It may not apply to newer upstream versions without changes.
 
 ## 2. Build
 

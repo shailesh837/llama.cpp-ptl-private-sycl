@@ -2626,8 +2626,6 @@ static bool ggml_sycl_mul_mat_vec_q_xmx_type(ggml_type       type,
             XMX_RUN(xmx_traits_q6_k);
         case GGML_TYPE_Q8_0:
             XMX_RUN(xmx_traits_q8_0);
-        case GGML_TYPE_Q4_0:
-            XMX_RUN(xmx_traits_q4_0);
         default:
             return false;
     }
