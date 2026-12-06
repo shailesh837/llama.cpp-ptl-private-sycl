@@ -2,7 +2,8 @@
 # Qwen4-35B-A3B on Panther Lake (Arc B390, SYCL) with the DFlash2 drafter. Setup of the 6 Dec Agents4PLC run
 # (95/117 strict, 62.3 tok/s decode); see ptl-qwen4/README.md.
 #   MODEL_DIR=<dir with the Q6_K variant> DRAFT=<dflash2 gguf> ptl-qwen4/run_server.sh
-# Optional: HOST (127.0.0.1), PORT (8617), CTX (65536), THINK=1 (thinking on), N_MAX (7), P_MIN (0.6), CPUSET (0-3 = P-cores)
+# Optional: HOST (127.0.0.1), PORT (8617), CTX (65536), THINK=1 (thinking on), N_MAX (7), P_MIN (0.6), CPUSET (0-3 = P-cores),
+#   SPEC_TYPE (draft-dflash2), EXTRA_ARGS (more llama-server options)
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(dirname "$HERE")
 MODEL=${MODEL_DIR:?MODEL_DIR}/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf; DRAFT=${DRAFT:?DRAFT}
 [ -f "$MODEL" ] && [ -f "$DRAFT" ] || { echo "model or drafter file missing"; exit 1; }
@@ -19,5 +20,6 @@ for f in sys.argv[1:]:
 if [ "${THINK:-0}" = 1 ]; then T="--reasoning on --reasoning-preserve"; else T="--reasoning off --no-reasoning-preserve"; fi
 exec taskset -c ${CPUSET:-0-3} "$ROOT/build/bin/llama-server" -m "$MODEL" -lm dio -lzm on -ngl 99 -fa on --jinja $T \
     -c ${CTX:-65536} -np 1 -b 4096 -ub 2048 -md "$DRAFT" -ngld 99 \
-    --spec-type draft-dflash2 --spec-draft-n-max ${N_MAX:-7} --spec-draft-p-min ${P_MIN:-0.6} \
-    -cram 0 --alias qwen4-35b-a3b --host ${HOST:-127.0.0.1} --port ${PORT:-8617}
+    --spec-type ${SPEC_TYPE:-draft-dflash2} --spec-draft-n-max ${N_MAX:-7} --spec-draft-p-min ${P_MIN:-0.6} \
+    --chat-template-file "$HERE/chat_template_medium.jinja" \
+    ${EXTRA_ARGS:-} -cram 0 --alias qwen4-35b-a3b --host ${HOST:-127.0.0.1} --port ${PORT:-8617}

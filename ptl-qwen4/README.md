@@ -65,3 +65,20 @@ MODEL_DIR=/path/to/Qwen4-35B-A3B_dQ6_Ko DRAFT=/path/to/dflash2-Qwen4-35B-A3B-BF1
 - One Agents4PLC run with DFlash2, Structured Text only; Ladder and HMI tasks are not measured.
 - Reports in PR #33695 say DFlash2 is weaker than MTP on prose and on very long contexts (50-100k tokens); only short PLC prompts were measured here.
 - Measured on one machine. PR #33695 is not merged upstream and may still change.
+
+## Thinking on (agents such as opencode)
+
+Start with `THINK=1`. Qwen4's chat template accepts the reasoning levels `xhigh`, `high`, `low` and `off`; clients that send
+`medium` got an HTTP 500 ("Unexpected reasoning effort medium"). `run_server.sh` therefore loads `chat_template_medium.jinja`,
+a copy of the model's template that treats `medium` as `low`.
+
+Measured on 6 Dec with opencode (mcpbench, guidance quickstart-lean, 3 repeats, temperature 1.0):
+
+| Reasoning level | Checks | Attempts fully passed | Decode tok/s | Draft acceptance |
+|---|---|---|---|---|
+| low (sent as medium) | 91 / 99 | 10 / 15 | 33.3 | 0.69 |
+| high | 94 / 99 | 12 / 15 | 33.2 | 0.70 |
+
+With thinking on the speed is about 33 tok/s, not the 62 tok/s of the thinking-off benchmark: the drafter predicts reasoning
+text poorly, and attention cost grows with the context (36 tok/s below 10k tokens, 30 above 30k). Other drafter settings,
+the MTP drafter and the n-gram lookup drafters (`SPEC_TYPE=draft-dflash2,ngram-mod` etc.) did not improve this.
