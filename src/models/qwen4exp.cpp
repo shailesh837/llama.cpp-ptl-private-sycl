@@ -663,14 +663,30 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
-    hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
-    cur    = ffn_mix.cur;
-    cur    = build_layer_ffn(cur, il);
-    res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+    // LLAMA_QWEN4EXP_MTP_CROP_FFN=1: the attention above fills the draft KV for every token, but the FFN and the head
+    // are only read for the output rows, so narrow to them first. A decode with no output row skips the FFN.
+    static const bool crop_ffn = getenv("LLAMA_QWEN4EXP_MTP_CROP_FFN") != nullptr &&
+                                 atoi(getenv("LLAMA_QWEN4EXP_MTP_CROP_FFN")) != 0;
+    const bool    cropped = crop_ffn && crop_before_nextn(inp_out_ids) && (int64_t) n_outputs < n_tokens;
+    const int64_t n_rows  = cropped ? (int64_t) n_outputs : n_tokens;
+    if (cropped) {
+        res_hc = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens), inp_out_ids);
+        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_rows);
+    }
 
-    // the next draft step reads this residual as its h
-    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
-    ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+    ggml_tensor * flat;
+    if (cropped && n_rows == 0) {
+        flat = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_rows);
+    } else {
+        hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+        cur    = ffn_mix.cur;
+        cur    = build_layer_ffn(cur, il);
+        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+
+        // the next draft step reads this residual as its h
+        flat = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_rows);
+    }
+    ggml_tensor * flat_out = (inp_out_ids && !cropped) ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
     res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
     cb(res->t_h_nextn, "h_nextn", il);
     ggml_build_forward_expand(gf, res->t_h_nextn);
@@ -682,7 +698,17 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    if (model.output_short && cur->ne[1] > 0) {
+        // LLAMA_MTP_SHORTLIST: logits of the listed tokens, scattered into a -inf row of the full vocabulary
+        ggml_tensor * ls   = ggml_mul_mat(ctx0, model.output_short, cur);                  // [n_short, n_out]
+        const int64_t n_out   = ls->ne[1];
+        const int64_t n_vocab = model.output->ne[1];
+        ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_out), -INFINITY);
+        full = ggml_set_rows(ctx0, full, ggml_reshape_3d(ctx0, ls, 1, ls->ne[0], n_out), model.output_short_ids);
+        cur  = ggml_reshape_2d(ctx0, full, n_vocab, n_out);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

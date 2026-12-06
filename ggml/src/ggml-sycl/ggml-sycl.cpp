@@ -22,6 +22,9 @@
 #include <cstdlib>
 #include <float.h>
 #include <limits>
+#include <map>
+#include <chrono>
+#include <unistd.h>
 #include <optional>
 #include <stdint.h>
 #include <stdio.h>
@@ -5677,11 +5680,15 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     const ggml_tensor_extra_gpu * src0_extra =
         static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
     const bool use_reorder = src0_extra && src0_extra->optimized_feature.reorder;
+    // the Q2_0 fast kernel reads block pairs as dwords
+    const bool q2_0_fast = !use_reorder && src0->type == GGML_TYPE_Q2_0 && ggml_sycl_q2_0_fast_enabled() &&
+                           (ne10 / QK2_0) % 2 == 0 && src0->nb[1] % 4 == 0 && src0->nb[2] % 4 == 0 &&
+                           ((uintptr_t) src0->data) % 4 == 0;
 
     ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(),
         (size_t) ne11 * src1_padded_cols * sizeof(block_q8_1) / QK8_1);
     char * src1_ddq = src1_q8_alloc.get();
-    if (use_reorder) {
+    if (use_reorder || q2_0_fast) {
         quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>(
             (const float *) src1->data, src1_ddq, (int) ne10, (int) ne11,
             src1_padded_cols, stream);
@@ -5694,6 +5701,15 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     const size_t bytes_per_qrow = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
     const size_t src1_row_stride = (ne11 == 1) ? 0 : bytes_per_qrow;
 
+    if (q2_0_fast) {
+        ggml_sycl_mul_mat_vec_q2_0_fast_id(
+            src0->data, src1_ddq, (const int32_t *) ids->data,
+            (float *) dst->data, (int) ne10, nrows, n_experts_used,
+            /*expert_weight_stride=*/ src0->nb[2],
+            /*dst_row_stride=*/ dst->nb[1],
+            src1_row_stride, stream);
+        return true;
+    }
     if (use_reorder) {
         return ggml_sycl_mul_mat_vec_q_id_reorder(
             src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
@@ -5763,6 +5779,120 @@ static void mmid_counting_sort_rows(
     routed_row_src.resize(expert_row_offsets[n_as]);
 }
 
+// GGML_SYCL_MMID_SHARED=1: MTP verify (2..8 tokens) of Q2_0 experts in one launch, each expert read once
+// for all tokens that picked it. Returns false (nothing written) when the per-token path must be used.
+static bool ggml_sycl_mul_mat_id_q2_0_shared(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                             const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne12 = src1->ne[2];
+    if (ne12 < 2 || ne12 > 8 || ids->ne[1] != ne12 || ids->type != GGML_TYPE_I32) {
+        return false;
+    }
+    {
+        // the checks of the one-token path, on the first token's slice
+        ggml_tensor src1_t = *src1;
+        src1_t.ne[2]       = 1;
+        ggml_tensor ids_t  = *ids;
+        ids_t.ne[1]        = 1;
+        ggml_tensor dst_t  = *dst;
+        dst_t.ne[2]        = 1;
+        dst_t.src[0]       = const_cast<ggml_tensor *>(src0);
+        dst_t.src[1]       = &src1_t;
+        dst_t.src[2]       = &ids_t;
+        if (!ggml_sycl_mul_mat_id_should_use_mmvq(&dst_t)) {
+            return false;
+        }
+    }
+    // all tokens' rows must be one contiguous block, so one quantize launch covers them
+    if (src1->nb[2] != src1->nb[1] * (size_t) ne11) {
+        return false;
+    }
+    opt_for_reorder_id(&ctx, src0);
+    const ggml_tensor_extra_gpu * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+    const bool use_reorder = src0_extra && src0_extra->optimized_feature.reorder;
+    const bool q2_0_fast   = !use_reorder && src0->type == GGML_TYPE_Q2_0 && ggml_sycl_q2_0_fast_enabled() &&
+                             (ne10 / QK2_0) % 2 == 0 && src0->nb[1] % 4 == 0 && src0->nb[2] % 4 == 0 &&
+                             ((uintptr_t) src0->data) % 4 == 0;
+    if (!q2_0_fast) {
+        return false;
+    }
+
+    const queue_ptr stream           = ctx.stream();
+    const int       src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
+    const size_t    bytes_per_qrow   = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
+
+    ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(), (size_t) (ne11 * ne12) * bytes_per_qrow);
+    char * src1_ddq = src1_q8_alloc.get();
+    quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>((const float *) src1->data, src1_ddq, (int) ne10,
+                                                          (int) (ne11 * ne12), src1_padded_cols, stream);
+
+    ggml_sycl_mul_mat_vec_q2_0_shared_id(src0->data, src1_ddq, (const int32_t *) ids->data, (float *) dst->data,
+                                         (int) ne10, (int) src0->ne[1], (int) ne12, (int) ids->ne[0],
+                                         /*ids_stride_e=*/ ids->nb[0], /*ids_stride_t=*/ ids->nb[1],
+                                         /*expert_weight_stride=*/ src0->nb[2],
+                                         /*dst_stride_e=*/ dst->nb[1], /*dst_stride_t=*/ dst->nb[2],
+                                         /*vy_stride_e=*/ (ne11 == 1) ? 0 : bytes_per_qrow,
+                                         /*vy_stride_t=*/ (size_t) ne11 * bytes_per_qrow, stream);
+    return true;
+}
+
+// GGML_SYCL_MMID_SMALL_BATCH=N: MUL_MAT_ID with 2..N tokens (speculative verify) stays on the fused MMVQ kernels
+static int64_t ggml_sycl_mmid_small_batch() {
+    static const int64_t n = [] {
+        const char * e = getenv("GGML_SYCL_MMID_SMALL_BATCH");
+        return e ? (int64_t) atoi(e) : (int64_t) 0;
+    }();
+    return n;
+}
+
+// runs the one-token fused path once per token; false (nothing written) when the slices are not eligible
+static bool ggml_sycl_mul_mat_id_mmvq_small_batch(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                                  const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    const int64_t ne12 = src1->ne[2];
+    if (ne12 < 2 || ne12 > ggml_sycl_mmid_small_batch() || ids->ne[1] != ne12) {
+        return false;
+    }
+    // GGML_SYCL_DUMP_IDS=<file>: one line per small-batch MUL_MAT_ID call: tokens, experts per token, src0 rows, then the ids
+    static FILE * dump_ids = getenv("GGML_SYCL_DUMP_IDS") ? fopen(getenv("GGML_SYCL_DUMP_IDS"), "w") : nullptr;
+    if (dump_ids != nullptr && ids->type == GGML_TYPE_I32) {
+        const int64_t n_used = ids->ne[0];
+        std::vector<int32_t> host((size_t) (n_used * ne12));
+        for (int64_t t = 0; t < ne12; ++t) {
+            ctx.stream()->memcpy(host.data() + t * n_used, (const char *) ids->data + t * ids->nb[1], n_used * sizeof(int32_t)).wait();
+        }
+        fprintf(dump_ids, "%lld %lld %lld", (long long) ne12, (long long) n_used, (long long) src0->ne[1]);
+        for (int32_t v : host) {
+            fprintf(dump_ids, " %d", v);
+        }
+        fprintf(dump_ids, "\n");
+        fflush(dump_ids);
+    }
+    if (ggml_sycl_mmid_shared_enabled() && ggml_sycl_mul_mat_id_q2_0_shared(ctx, src0, src1, ids, dst)) {
+        return true;
+    }
+    for (int64_t t = 0; t < ne12; ++t) {
+        ggml_tensor src1_t = *src1;
+        src1_t.data  = (char *) src1->data + t * src1->nb[2];
+        src1_t.ne[2] = 1;
+        ggml_tensor ids_t = *ids;
+        ids_t.data  = (char *) ids->data + t * ids->nb[1];
+        ids_t.ne[1] = 1;
+        ggml_tensor dst_t = *dst;
+        dst_t.data   = (char *) dst->data + t * dst->nb[2];
+        dst_t.ne[2]  = 1;
+        dst_t.src[0] = const_cast<ggml_tensor *>(src0);
+        dst_t.src[1] = &src1_t;
+        dst_t.src[2] = &ids_t;
+        if (!ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, &src1_t, &ids_t, &dst_t)) {
+            // all slices share type and shape, so only the first can refuse
+            GGML_ASSERT(t == 0);
+            return false;
+        }
+    }
+    return true;
+}
+
 // true when the device MoE schedule may handle this MUL_MAT_ID: enabled, prefill, and an
 // f32/i32 layout it accepts; ggml_sycl_grouped_dequant_gemm_device decides type and width
 static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) {
@@ -5796,6 +5926,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
     }
     GGML_ASSERT(!ggml_sycl_mul_mat_id_should_use_mmvq(dst));
+
+    if (ggml_sycl_mul_mat_id_mmvq_small_batch(ctx, src0, src1, ids, dst)) {
+        return;
+    }
 
     // The per-expert loop below reads the experts in whatever layout they have: reorder MXFP4 here as well, so prompt processing does not depend on a single-token decode having run first.
     if (src0->type == GGML_TYPE_MXFP4) {
@@ -6773,6 +6907,56 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
     return skip;
 }
 
+// GGML_SYCL_OP_TIME=1: synchronous wall time per graph node (queue drained after each), keyed by op, weight type and shape.
+// touch /dev/shm/ggml_optime_dump to write /dev/shm/ggml_optime.<n>.txt and reset the counters.
+struct ggml_sycl_optime_state {
+    bool enabled = getenv("GGML_SYCL_OP_TIME") != nullptr;
+    std::map<std::string, std::pair<double, long>> acc;
+    std::string key;
+    std::chrono::steady_clock::time_point t0;
+    long graphs = 0;
+    int dumps = 0;
+};
+static ggml_sycl_optime_state g_optime;
+static void ggml_sycl_optime_mark(ggml_backend_sycl_context * ctx, const ggml_tensor * node) {
+    ctx->stream()->wait();
+    const auto now = std::chrono::steady_clock::now();
+    if (!g_optime.key.empty()) {
+        auto & e = g_optime.acc[g_optime.key];
+        e.first += std::chrono::duration<double, std::micro>(now - g_optime.t0).count();
+        e.second++;
+    }
+    g_optime.key.clear();
+    if (node != nullptr) {
+        char buf[256];
+        const ggml_tensor * a = node->src[0];
+        const ggml_tensor * b = node->src[1];
+        snprintf(buf, sizeof(buf), "%s|%s|%lldx%lldx%lld|%lldx%lld", ggml_op_name(node->op), a ? ggml_type_name(a->type) : "-",
+                 a ? (long long) a->ne[0] : 0, a ? (long long) a->ne[1] : 0, a ? (long long) a->ne[2] : 0,
+                 b ? (long long) b->ne[0] : 0, b ? (long long) b->ne[1] : 0);
+        g_optime.key = buf;
+    }
+    g_optime.t0 = std::chrono::steady_clock::now();
+}
+static void ggml_sycl_optime_graph_end() {
+    g_optime.graphs++;
+    if (access("/dev/shm/ggml_optime_dump", F_OK) != 0) {
+        return;
+    }
+    char name[64];
+    snprintf(name, sizeof(name), "/dev/shm/ggml_optime.%d.txt", g_optime.dumps++);
+    if (FILE * f = fopen(name, "w")) {
+        fprintf(f, "graphs %ld\n", g_optime.graphs);
+        for (const auto & kv : g_optime.acc) {
+            fprintf(f, "%.1f\t%ld\t%s\n", kv.second.first, kv.second.second, kv.first.c_str());
+        }
+        fclose(f);
+    }
+    g_optime.acc.clear();
+    g_optime.graphs = 0;
+    unlink("/dev/shm/ggml_optime_dump");
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_conv_window_match conv_window;
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -6782,6 +6966,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
+        }
+        if (g_optime.enabled) {
+            ggml_sycl_optime_mark(sycl_ctx, node);
         }
 
         // Run the window and cache updates at the convolution.
@@ -6909,6 +7096,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
         }
         GGML_ASSERT(ok);
+    }
+    if (g_optime.enabled) {
+        ggml_sycl_optime_mark(sycl_ctx, nullptr);
+        ggml_sycl_optime_graph_end();
     }
 }
 
