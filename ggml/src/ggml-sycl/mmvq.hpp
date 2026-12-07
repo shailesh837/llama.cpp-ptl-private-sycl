@@ -132,6 +132,15 @@ void ggml_sycl_mul_mat_vec_q2_0_shared_id(const void * vx_base, const void * vy,
                                           size_t dst_stride_e, size_t dst_stride_t, size_t vy_stride_e,
                                           size_t vy_stride_t, dpct::queue_ptr stream);
 
+// Reorder (SoA) expert kernel shared across the tokens of a verify batch, for Q4_K, Q5_K and Q6_K
+// (GGML_SYCL_MMID_SHARED_KQ): see mmvq.cpp.
+bool ggml_sycl_mul_mat_vec_q_id_reorder_shared(
+    enum ggml_type src0_type, const void * vx_base, const void * vy, const int32_t * ids_dev,
+    float * dst_base, int ncols, int nrows, int n_tokens, int n_used,
+    size_t ids_stride_e, size_t ids_stride_t, size_t expert_weight_stride,
+    size_t dst_stride_e, size_t dst_stride_t, size_t vy_stride_e, size_t vy_stride_t,
+    int rows_per_sg, int32_t * table, dpct::queue_ptr stream);
+
 bool ggml_sycl_mul_mat_vec_q_id_supports_type(enum ggml_type src0_type);
 bool ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(enum ggml_type src0_type);
 

@@ -3071,6 +3071,357 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder(
     }
 }
 
+// =============================================================================================
+// reorder (SoA) expert kernel shared across tokens, for Q4_K, Q5_K and Q6_K
+// experts (GGML_SYCL_MMID_SHARED_KQ=R, MTP verify with 2..8 tokens). One launch for all tokens. A
+// sub-group belongs to one (token, slot) pair and R weight rows. If an earlier pair holds the same
+// expert it does nothing; otherwise it computes these rows for its own pair and for every later
+// pair that holds the expert too, with each weight block unpacked once for all of them. Per
+// (token, slot, row) the terms and their order are those of mul_mat_vec_q_moe_reorder.
+// Which pairs share an expert is worked out once per call by a small kernel (kq_shared_table: for each
+// pair, whether it is the first with its expert and which pair is the next with it); a thread of the
+// main kernel reads two to four entries of that table instead of comparing ids itself.
+//   GGML_SYCL_MMID_SHARED_KQ_MODE=2 (default): the R rows share the activation loads too (rows inside
+//                                    the block loop, R at most 4)
+//   GGML_SYCL_MMID_SHARED_KQ_MODE=1: one row after the other
+// =============================================================================================
+#define KQ_SHARED_MAX_TOKENS 8
+#define KQ_SHARED_CHUNK 4
+
+// The dot product of reorder_vec_dot_q_sycl<T> in two halves: the weight side (load) and the activation
+// side (load_activations), joined by apply. Q4_K and Q5_K have this split already (their operator() is
+// apply(load, load_activations)); for Q6_K it is written out here from its operator().
+template <ggml_type T> struct kq_split {
+    using fn          = reorder_vec_dot_q_sycl<T>;
+    using weights     = typename fn::weights;
+    using activations = typename fn::activations;
+    __dpct_inline__ static weights load(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
+                                        const std::pair<int, int> d_offset, const int & iqs) {
+        return fn::load(vbq, ibx_offset, d_offset, iqs);
+    }
+    __dpct_inline__ static activations load_activations(const int8_t * q8_1_quant_ptr, const sycl::half2 * q8_1_ds,
+                                                        const int & iqs) {
+        return fn::load_activations(q8_1_quant_ptr, q8_1_ds, iqs);
+    }
+    __dpct_inline__ static float apply(const weights & w, const activations & a) { return fn::apply(w, a); }
+};
+
+template <> struct kq_split<GGML_TYPE_Q6_K> {
+    struct weights {
+        int    vl;
+        int    vh;
+        int8_t sc0;
+        int8_t sc1;
+        float  d;
+    };
+    struct activations {
+        int   u0;
+        int   u1;
+        float d80;
+        float d81;
+    };
+    __dpct_inline__ static weights load(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
+                                        const std::pair<int, int> d_offset, const int & iqs) {
+        const uint8_t *   base   = static_cast<const uint8_t *>(vbq);
+        const uint8_t *   ql     = base + ibx_offset.first;
+        const uint8_t *   qh     = base + ibx_offset.second;
+        const int8_t *    scales = reinterpret_cast<const int8_t *>(base + d_offset.first);
+        const ggml_half * d      = (const ggml_half *) (base + d_offset.second);
+
+        const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+        const int vh_shift     = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+
+        weights w;
+        w.vl = get_int_from_uint8(ql, iqs);
+        w.vh = get_int_from_uint8(qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+        const int8_t * scs = scales + scale_offset;
+        w.sc0 = scs[0];
+        w.sc1 = scs[4];
+        w.d   = *d;
+        return w;
+    }
+    __dpct_inline__ static activations load_activations(const int8_t * q8_1_quant_ptr, const sycl::half2 * q8_1_ds,
+                                                        const int & iqs) {
+        const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+        activations a;
+        a.u0  = get_int_from_int8_aligned(q8_1_quant_ptr + bq8_offset * QK8_1, iqs % QI8_1);
+        a.u1  = get_int_from_int8_aligned(q8_1_quant_ptr + (bq8_offset + 2) * QK8_1, iqs % QI8_1);
+        a.d80 = (*(q8_1_ds + bq8_offset + 0))[0];
+        a.d81 = (*(q8_1_ds + bq8_offset + 2))[0];
+        return a;
+    }
+    __dpct_inline__ static float apply(const weights & w, const activations & a) {
+        return vec_dot_q6_K_q8_1_impl_mmvq_scalar(w.vl, w.vh, a.u0, a.u1, w.sc0, w.sc1, w.d, a.d80, a.d81);
+    }
+};
+
+// RPSG weight rows of one expert for K (token, slot) pairs. Only the first K of the four activation and
+// destination pointers are used.
+template <ggml_type T, int RPSG, int K, bool ROWS_INSIDE>
+static __dpct_inline__ void kq_shared_rows(const char * __restrict__ vx,
+                                           const char * vy0, const char * vy1, const char * vy2, const char * vy3,
+                                           float * d0, float * d1, float * d2, float * d3,
+                                           const int row0, const int nrows, const int ncols,
+                                           const sycl::sub_group & sg) {
+    using split        = kq_split<T>;
+    using block_type   = ggml_sycl_reordered::block_q_t<T>;
+    using block_traits = typename block_type::traits;
+    constexpr int vdr_mmvq                    = block_traits::vdr_mmvq;
+    const int     blocks_per_row              = ncols / block_traits::qk;
+    constexpr int blocks_per_subgroup         = ceil_div(vdr_mmvq * WARP_SIZE, block_traits::qi);
+    constexpr int block_elements_per_subgroup = block_traits::qi / vdr_mmvq;
+    const int     nblocks                     = nrows * (ncols / block_traits::qk);
+
+    static_assert(blocks_per_subgroup > 0);
+    static_assert(block_elements_per_subgroup > 0);
+    static_assert(K >= 1 && K <= KQ_SHARED_CHUNK);
+
+    const char * const vy[KQ_SHARED_CHUNK]  = { vy0, vy1, vy2, vy3 };
+    float * const      dst[KQ_SHARED_CHUNK] = { d0, d1, d2, d3 };
+    const int          lane                 = sg.get_local_linear_id();
+
+    if constexpr (ROWS_INSIDE) {
+        float partial_sum[K][RPSG] = {};
+        for (int i = lane / block_elements_per_subgroup; i < blocks_per_row; i += blocks_per_subgroup) {
+            const int iby = i * block_type::block_to_q8_1_ratio();
+#pragma unroll
+            for (int elem = 0; elem < block_elements_per_subgroup; elem += WARP_SIZE) {
+                const int iqs = elem + vdr_mmvq * (lane % block_elements_per_subgroup);
+                typename split::weights w[RPSG];
+#pragma unroll
+                for (int r = 0; r < RPSG; ++r) {
+                    const int row = sycl::min(row0 + r, nrows - 1);
+                    const int ibx = row * blocks_per_row + i;
+                    w[r] = split::load(vx, block_type::get_block_offset(ibx, nblocks),
+                                       block_type::get_d_offset(nrows, ncols, ibx), iqs);
+                }
+#pragma unroll
+                for (int k = 0; k < K; ++k) {
+                    const auto a = split::load_activations(
+                        (const int8_t *) vy[k] + iby * QK8_1,
+                        (const sycl::half2 *) (vy[k] + ncols + iby * sizeof(sycl::half2)), iqs);
+#pragma unroll
+                    for (int r = 0; r < RPSG; ++r) {
+                        partial_sum[k][r] += split::apply(w[r], a);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+#pragma unroll
+            for (int r = 0; r < RPSG; ++r) {
+                const float sum = sycl::reduce_over_group(sg, partial_sum[k][r], std::plus<>());
+                if (sg.leader() && row0 + r < nrows) {
+                    dst[k][row0 + r] = sum;
+                }
+            }
+        }
+    } else {
+        for (int r = 0; r < RPSG; ++r) {
+            const int row = row0 + r;
+            if (row >= nrows) {
+                break;
+            }
+            float partial_sum[K] = {};
+            for (int i = lane / block_elements_per_subgroup; i < blocks_per_row; i += blocks_per_subgroup) {
+                const int ibx = row * blocks_per_row + i;
+                const int iby = i * block_type::block_to_q8_1_ratio();
+#pragma unroll
+                for (int elem = 0; elem < block_elements_per_subgroup; elem += WARP_SIZE) {
+                    const int  iqs = elem + vdr_mmvq * (lane % block_elements_per_subgroup);
+                    const auto w   = split::load(vx, block_type::get_block_offset(ibx, nblocks),
+                                                 block_type::get_d_offset(nrows, ncols, ibx), iqs);
+#pragma unroll
+                    for (int k = 0; k < K; ++k) {
+                        const auto a = split::load_activations(
+                            (const int8_t *) vy[k] + iby * QK8_1,
+                            (const sycl::half2 *) (vy[k] + ncols + iby * sizeof(sycl::half2)), iqs);
+                        partial_sum[k] += split::apply(w, a);
+                    }
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < K; ++k) {
+                const float sum = sycl::reduce_over_group(sg, partial_sum[k], std::plus<>());
+                if (sg.leader()) {
+                    dst[k][row] = sum;
+                }
+            }
+        }
+    }
+}
+
+// 8 experts per token, so that pair -> (token, slot) is a shift and a mask in the kernel
+#define KQ_SHARED_N_USED 8
+
+template <ggml_type T, int RPSG, bool ROWS_INSIDE>
+static void mul_mat_vec_q_moe_reorder_shared(
+    const void * __restrict__ vx_base, const void * __restrict__ vy_base,
+    float * __restrict__ dst_base, const int32_t * __restrict__ ids_dev,
+    const int32_t * __restrict__ table,
+    const int ncols, const int nrows,
+    const size_t ids_stride_e, const size_t ids_stride_t,
+    const size_t expert_weight_stride, const size_t dst_stride_e, const size_t dst_stride_t,
+    const size_t vy_stride_e, const size_t vy_stride_t,
+    const sycl::nd_item<3> & item_ct1) {
+    const int slot = item_ct1.get_group(1);   // pair = token * 8 + slot of the token
+
+    // Uniform over the sub-group: an earlier pair holds this expert and computes this pair's rows too
+    if (table[2 * slot] == 0) {
+        return;
+    }
+
+    const int i02 = *(const int32_t *) ((const char *) ids_dev + (size_t) (slot / KQ_SHARED_N_USED) * ids_stride_t +
+                                        (size_t) (slot % KQ_SHARED_N_USED) * ids_stride_e);
+
+    const char * vx   = (const char *) vx_base + (size_t) i02 * expert_weight_stride;
+    const auto   sg   = item_ct1.get_sub_group();
+    const int    row0 = item_ct1.get_group(2) * RPSG;   // one sub-group per work-group
+
+    const auto vy_at = [=](const int te) {
+        return (const char *) vy_base + (size_t) (te / KQ_SHARED_N_USED) * vy_stride_t +
+               (size_t) (te % KQ_SHARED_N_USED) * vy_stride_e;
+    };
+    const auto dst_at = [=](const int te) {
+        return (float *) ((char *) dst_base + (size_t) (te / KQ_SHARED_N_USED) * dst_stride_t +
+                          (size_t) (te % KQ_SHARED_N_USED) * dst_stride_e);
+    };
+
+    // its own pair, then every later pair that holds the same expert (the chain in the table), in chunks of
+    // up to KQ_SHARED_CHUNK; all of this is uniform over the sub-group
+    int a0 = slot;
+    while (a0 >= 0) {
+        const int a1 = table[2 * a0 + 1];
+        const int a2 = a1 >= 0 ? table[2 * a1 + 1] : -1;
+        const int a3 = a2 >= 0 ? table[2 * a2 + 1] : -1;
+        const int n  = 1 + (a1 >= 0) + (a2 >= 0) + (a3 >= 0);
+        // pointers of pairs that do not exist are never used (K below)
+        const int b1 = a1 >= 0 ? a1 : a0;
+        const int b2 = a2 >= 0 ? a2 : a0;
+        const int b3 = a3 >= 0 ? a3 : a0;
+        switch (n) {
+            case 1:
+                kq_shared_rows<T, RPSG, 1, ROWS_INSIDE>(vx, vy_at(a0), vy_at(b1), vy_at(b2), vy_at(b3), dst_at(a0),
+                                                        dst_at(b1), dst_at(b2), dst_at(b3), row0, nrows, ncols, sg);
+                break;
+            case 2:
+                kq_shared_rows<T, RPSG, 2, ROWS_INSIDE>(vx, vy_at(a0), vy_at(b1), vy_at(b2), vy_at(b3), dst_at(a0),
+                                                        dst_at(b1), dst_at(b2), dst_at(b3), row0, nrows, ncols, sg);
+                break;
+            case 3:
+                kq_shared_rows<T, RPSG, 3, ROWS_INSIDE>(vx, vy_at(a0), vy_at(b1), vy_at(b2), vy_at(b3), dst_at(a0),
+                                                        dst_at(b1), dst_at(b2), dst_at(b3), row0, nrows, ncols, sg);
+                break;
+            default:
+                kq_shared_rows<T, RPSG, 4, ROWS_INSIDE>(vx, vy_at(a0), vy_at(b1), vy_at(b2), vy_at(b3), dst_at(a0),
+                                                        dst_at(b1), dst_at(b2), dst_at(b3), row0, nrows, ncols, sg);
+                break;
+        }
+        a0 = a3 >= 0 ? table[2 * a3 + 1] : -1;
+    }
+}
+
+// table[2 * te] = 1 if no earlier pair holds the expert of pair te (an earlier slot of the same token counts
+// too: the model never picks an expert twice for one token, the tests do); table[2 * te + 1] = the next
+// pair that holds it, or -1.
+static void kq_shared_table(const int32_t * ids_dev, int32_t * table, const int n_tokens,
+                            const size_t ids_stride_e, const size_t ids_stride_t, dpct::queue_ptr stream) {
+    const int n_te = n_tokens * KQ_SHARED_N_USED;
+    stream->parallel_for(sycl::range<1>((size_t) n_te), [=](sycl::id<1> idx) {
+        const char * ids   = (const char *) ids_dev;
+        const auto   id_at = [=](const int te) {
+            return *(const int32_t *) (ids + (size_t) (te / KQ_SHARED_N_USED) * ids_stride_t +
+                                       (size_t) (te % KQ_SHARED_N_USED) * ids_stride_e);
+        };
+        const int te    = (int) idx[0];
+        const int id    = id_at(te);
+        int       owner = 1;
+        for (int j = 0; j < te; ++j) {
+            owner = id_at(j) == id ? 0 : owner;
+        }
+        int next = -1;
+        for (int j = n_te - 1; j > te; --j) {
+            next = id_at(j) == id ? j : next;
+        }
+        table[2 * te]     = owner;
+        table[2 * te + 1] = next;
+    });
+}
+
+template <ggml_type T, int RPSG, bool ROWS_INSIDE>
+static void launch_mul_mat_vec_q_moe_reorder_shared(
+    const void * vx_base, const void * vy, const int32_t * ids_dev, const int32_t * table, float * dst_base,
+    const int ncols, const int nrows, const int n_tokens,
+    const size_t ids_stride_e, const size_t ids_stride_t,
+    const size_t expert_weight_stride, const size_t dst_stride_e, const size_t dst_stride_t,
+    const size_t vy_stride_e, const size_t vy_stride_t, dpct::queue_ptr stream) {
+    const int            groups = (nrows + RPSG - 1) / RPSG;
+    const sycl::range<3> block_nums(1, (unsigned) (n_tokens * KQ_SHARED_N_USED), (unsigned) groups);
+    const sycl::range<3> block_dims(1, 1, WARP_SIZE);
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<3>(block_nums * block_dims, block_dims),
+            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                mul_mat_vec_q_moe_reorder_shared<T, RPSG, ROWS_INSIDE>(
+                    vx_base, vy, dst_base, ids_dev, table, ncols, nrows,
+                    ids_stride_e, ids_stride_t, expert_weight_stride, dst_stride_e, dst_stride_t,
+                    vy_stride_e, vy_stride_t, item);
+            });
+    });
+}
+
+// vy: the src1 rows of all tokens quantized with quantize_and_reorder_q8_1_soa, token t / slot e at
+// t * vy_stride_t + e * vy_stride_e. vx_base: reordered experts. rows_per_sg: 1, 2, 4 or 8. table: device
+// memory for 2 * n_tokens * n_used int32, filled here. Returns false (nothing launched) for a type it does
+// not handle or if a token has another number of experts than 8.
+bool ggml_sycl_mul_mat_vec_q_id_reorder_shared(
+    enum ggml_type src0_type, const void * vx_base, const void * vy, const int32_t * ids_dev,
+    float * dst_base, int ncols, int nrows, int n_tokens, int n_used,
+    size_t ids_stride_e, size_t ids_stride_t, size_t expert_weight_stride,
+    size_t dst_stride_e, size_t dst_stride_t, size_t vy_stride_e, size_t vy_stride_t,
+    int rows_per_sg, int32_t * table, dpct::queue_ptr stream) {
+    GGML_ASSERT(n_tokens >= 1 && n_tokens <= KQ_SHARED_MAX_TOKENS);
+    if (n_used != KQ_SHARED_N_USED ||
+        (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K && src0_type != GGML_TYPE_Q6_K)) {
+        return false;
+    }
+    kq_shared_table(ids_dev, table, n_tokens, ids_stride_e, ids_stride_t, stream);
+    static const int mode = [] {
+        const char * e = getenv("GGML_SYCL_MMID_SHARED_KQ_MODE");
+        return e != nullptr ? atoi(e) : 2;
+    }();
+#define KQS(T, R, M)                                                                                           \
+    launch_mul_mat_vec_q_moe_reorder_shared<T, R, M>(                                                          \
+        vx_base, vy, ids_dev, table, dst_base, ncols, nrows, n_tokens, ids_stride_e, ids_stride_t,            \
+        expert_weight_stride, dst_stride_e, dst_stride_t, vy_stride_e, vy_stride_t, stream)
+#define KQS_ROWS(T)                                                                                            \
+    if (mode == 2) {                                                                                           \
+        switch (rows_per_sg) {                                                                                 \
+            case 1:  KQS(T, 1, true); break;                                                                   \
+            case 2:  KQS(T, 2, true); break;                                                                   \
+            default: KQS(T, 4, true); break;                                                                   \
+        }                                                                                                      \
+    } else {                                                                                                   \
+        switch (rows_per_sg) {                                                                                 \
+            case 1:  KQS(T, 1, false); break;                                                                  \
+            case 2:  KQS(T, 2, false); break;                                                                  \
+            case 4:  KQS(T, 4, false); break;                                                                  \
+            default: KQS(T, 8, false); break;                                                                  \
+        }                                                                                                      \
+    }                                                                                                          \
+    return true;
+    switch (src0_type) {
+        case GGML_TYPE_Q4_K: KQS_ROWS(GGML_TYPE_Q4_K)
+        case GGML_TYPE_Q5_K: KQS_ROWS(GGML_TYPE_Q5_K)
+        case GGML_TYPE_Q6_K: KQS_ROWS(GGML_TYPE_Q6_K)
+        default:
+            return false;
+    }
+#undef KQS_ROWS
+#undef KQS
+}
+
 template <typename reorder_vec_dot_q_sycl, int ncols_dst, int rows_per_sg>
 static void launch_mul_mat_vec_q_reorder_glu_impl(const void * vx, const void * vgate, const void * vy, float * dst,
                                              const int ncols, const int nrows, const int stride_col_y_bytes,

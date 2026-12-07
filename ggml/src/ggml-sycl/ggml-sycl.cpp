@@ -5837,6 +5837,100 @@ static bool ggml_sycl_mul_mat_id_q2_0_shared(ggml_backend_sycl_context & ctx, co
     return true;
 }
 
+// GGML_SYCL_MMID_SHARED_KQ=R (R = 1, 2, 4 or 8 weight rows per sub-group; default 0 = off): speculative verify
+// (2..8 tokens) of reordered Q4_K, Q5_K and Q6_K experts in one launch, each expert read once for all tokens
+// that picked it. Returns false (nothing written) when the per-token path must be used.
+static int ggml_sycl_mmid_shared_kq() {
+    static const int r = [] {
+        const char * e = getenv("GGML_SYCL_MMID_SHARED_KQ");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    return r;
+}
+
+// GGML_SYCL_MMID_SHARED_KQ_CHECK=1: run the per-token path after the shared kernel and compare the two results.
+// Its lines are warnings, so that llama-server prints them without a raised verbosity.
+static bool ggml_sycl_mmid_shared_kq_check() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_SYCL_MMID_SHARED_KQ_CHECK");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static bool ggml_sycl_mul_mat_id_kq_shared(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                           const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    if (ggml_sycl_mmid_shared_kq() <= 0) {
+        return false;
+    }
+    // with the check switch the first refusals say why the per-token path runs
+    const auto refuse = [&](const char * why) {
+        static int n_said = 0;
+        if (ggml_sycl_mmid_shared_kq_check() && n_said < 8) {
+            n_said++;
+            GGML_LOG_WARN("%s: per-token path, %s (%s, src1 %lld x %lld x %lld, ids %lld x %lld)\n", __func__, why,
+                          ggml_type_name(src0->type), (long long) src1->ne[0], (long long) src1->ne[1],
+                          (long long) src1->ne[2], (long long) ids->ne[0], (long long) ids->ne[1]);
+        }
+        return false;
+    };
+    if (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K) {
+        return refuse("type");
+    }
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne12 = src1->ne[2];
+    if (ne12 < 2 || ne12 > 8 || ids->ne[1] != ne12 || ids->type != GGML_TYPE_I32 || ids->ne[0] != 8) {
+        return refuse("not 2..8 tokens with 8 experts each");
+    }
+    {
+        // the checks of the one-token path, on the first token's slice
+        ggml_tensor src1_t = *src1;
+        src1_t.ne[2]       = 1;
+        ggml_tensor ids_t  = *ids;
+        ids_t.ne[1]        = 1;
+        ggml_tensor dst_t  = *dst;
+        dst_t.ne[2]        = 1;
+        dst_t.src[0]       = const_cast<ggml_tensor *>(src0);
+        dst_t.src[1]       = &src1_t;
+        dst_t.src[2]       = &ids_t;
+        if (!ggml_sycl_mul_mat_id_should_use_mmvq(&dst_t)) {
+            return refuse("the one-token path does not take a slice");
+        }
+    }
+    // all tokens' rows must be one contiguous block, so one quantize launch covers them
+    if (src1->nb[2] != src1->nb[1] * (size_t) ne11) {
+        return refuse("the tokens' rows are not one block");
+    }
+    opt_for_reorder_id(&ctx, src0);
+    const ggml_tensor_extra_gpu * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+    if (!(src0_extra && src0_extra->optimized_feature.reorder)) {
+        return refuse("the experts are not in the reordered layout");
+    }
+
+    const queue_ptr stream           = ctx.stream();
+    const int       src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
+    const size_t    bytes_per_qrow   = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
+
+    ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(), (size_t) (ne11 * ne12) * bytes_per_qrow);
+    char * src1_ddq = src1_q8_alloc.get();
+    quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>((const float *) src1->data, src1_ddq, (int) ne10,
+                                                          (int) (ne11 * ne12), src1_padded_cols, stream);
+
+    // which pairs share an expert: filled by a small kernel in front of the main one
+    ggml_sycl_pool_alloc<int32_t> table_alloc(ctx.pool(), (size_t) (2 * ne12 * ids->ne[0]));
+
+    return ggml_sycl_mul_mat_vec_q_id_reorder_shared(
+        src0->type, src0->data, src1_ddq, (const int32_t *) ids->data, (float *) dst->data,
+        (int) ne10, (int) src0->ne[1], (int) ne12, (int) ids->ne[0],
+        /*ids_stride_e=*/ ids->nb[0], /*ids_stride_t=*/ ids->nb[1],
+        /*expert_weight_stride=*/ src0->nb[2],
+        /*dst_stride_e=*/ dst->nb[1], /*dst_stride_t=*/ dst->nb[2],
+        /*vy_stride_e=*/ (ne11 == 1) ? 0 : bytes_per_qrow,
+        /*vy_stride_t=*/ (size_t) ne11 * bytes_per_qrow,
+        ggml_sycl_mmid_shared_kq(), table_alloc.get(), stream);
+}
+
 // GGML_SYCL_MMID_SMALL_BATCH=N: MUL_MAT_ID with 2..N tokens (speculative verify) stays on the fused MMVQ kernels
 static int64_t ggml_sycl_mmid_small_batch() {
     static const int64_t n = [] {
@@ -5871,6 +5965,15 @@ static bool ggml_sycl_mul_mat_id_mmvq_small_batch(ggml_backend_sycl_context & ct
     if (ggml_sycl_mmid_shared_enabled() && ggml_sycl_mul_mat_id_q2_0_shared(ctx, src0, src1, ids, dst)) {
         return true;
     }
+    std::vector<float> kq_ref;   // GGML_SYCL_MMID_SHARED_KQ_CHECK=1: the shared kernel's result
+    if (ggml_sycl_mul_mat_id_kq_shared(ctx, src0, src1, ids, dst)) {
+        if (!ggml_sycl_mmid_shared_kq_check()) {
+            return true;
+        }
+        kq_ref.resize(ggml_nbytes(dst) / sizeof(float));
+        ctx.stream()->wait_and_throw();
+        ctx.stream()->memcpy(kq_ref.data(), dst->data, kq_ref.size() * sizeof(float)).wait();
+    }
     for (int64_t t = 0; t < ne12; ++t) {
         ggml_tensor src1_t = *src1;
         src1_t.data  = (char *) src1->data + t * src1->nb[2];
@@ -5888,6 +5991,29 @@ static bool ggml_sycl_mul_mat_id_mmvq_small_batch(ggml_backend_sycl_context & ct
             // all slices share type and shape, so only the first can refuse
             GGML_ASSERT(t == 0);
             return false;
+        }
+    }
+    if (!kq_ref.empty()) {
+        std::vector<float> per_token(kq_ref.size());
+        ctx.stream()->wait_and_throw();
+        ctx.stream()->memcpy(per_token.data(), dst->data, per_token.size() * sizeof(float)).wait();
+        size_t n_diff  = 0;
+        float  max_abs = 0.0f;
+        for (size_t i = 0; i < kq_ref.size(); ++i) {
+            if (memcmp(&kq_ref[i], &per_token[i], sizeof(float)) != 0) {
+                n_diff++;
+                max_abs = std::max(max_abs, std::fabs(kq_ref[i] - per_token[i]));
+            }
+        }
+        static int64_t n_calls = 0;
+        static int64_t n_bad   = 0;
+        n_calls++;
+        n_bad += n_diff != 0;
+        if ((n_diff != 0 && n_bad <= 10) || (n_calls & (n_calls - 1)) == 0) {
+            GGML_LOG_WARN("%s: kq-shared check, call %lld (%lld tokens, %s): %zu of %zu values differ from the "
+                          "per-token path, max abs %g; calls with a difference so far: %lld\n",
+                          __func__, (long long) n_calls, (long long) ne12, ggml_type_name(src0->type), n_diff,
+                          kq_ref.size(), (double) max_abs, (long long) n_bad);
         }
     }
     return true;

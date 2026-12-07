@@ -14108,6 +14108,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
+
+    // K-quant experts in Qwen4's shapes at verify batch sizes (GGML_SYCL_MMID_SHARED_KQ), with 256 experts to
+    // choose from and with 12, so that the tokens of a batch share most of them
+    for (ggml_type ty : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int n : {1, 2, 3, 5, 8}) {
+            test_cases.emplace_back(new test_mul_mat_id(ty, GGML_TYPE_F32, 256, 8, true,   512, n, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(ty, GGML_TYPE_F32, 256, 8, false, 2048, n,  512));
+            test_cases.emplace_back(new test_mul_mat_id(ty, GGML_TYPE_F32,  12, 8, true,   512, n, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(ty, GGML_TYPE_F32,  12, 8, false, 2048, n,  512));
+        }
+    }
     // CUDA few-row MMQ for NVFP4 (also in the loop above): 8-bit src1 (by default and with GGML_PREC_Q8) from 7 tokens (DGX Spark: 9),
     // 4-bit src1 only with GGML_PREC_Q4, from 6 tokens (DGX Spark: 8), K = 8 units and not a multiple of 256
     for (int64_t n : {7, 8, 9, 21, 24}) {
