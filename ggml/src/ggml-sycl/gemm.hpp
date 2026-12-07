@@ -63,6 +63,16 @@ public:
         dnnl::primitive_attr primitive_attr;
         primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
 
+        // With a oneDNN newer than 3.11 some of the multiplies of prompt batches get kernels whose result changes
+        // from one execution to the next (seen with 3.14 on Panther Lake, Arc B390). The attribute excludes
+        // those kernels. GGML_SYCL_DNNL_DETERMINISTIC=0/1 overrides the default.
+        static const bool dnnl_det = [] {
+            const char * e = getenv("GGML_SYCL_DNNL_DETERMINISTIC");
+            if (e) { return atoi(e) != 0; }
+            return DNNL_VERSION_MAJOR > 3 || (DNNL_VERSION_MAJOR == 3 && DNNL_VERSION_MINOR > 11);
+        }();
+        if (dnnl_det) { primitive_attr.set_deterministic(true); }
+
 #ifdef GGML_SYCL_F16
         primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
 #endif
