@@ -4219,3 +4219,5 @@ void ggml_sycl_mul_mat_vec_q2_0_shared_id(const void * vx_base, const void * vy,
     }
 #undef Q2V2S
 }
+
+#include "mmvq-q2split.inc"

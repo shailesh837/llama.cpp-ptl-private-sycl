@@ -73,6 +73,7 @@
 #include "ggml-sycl/element_wise.hpp"
 #include "ggml-sycl/fwht.hpp"
 #include "ggml-sycl/fused-gemm.hpp"
+#include "ggml-sycl/mmid-dnn.hpp"
 #include "ggml-sycl/gemm.hpp"
 #include "ggml-sycl/getrows.hpp"
 #include "ggml-sycl/mem.hpp"
@@ -908,6 +909,8 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
 
+    ggml_sycl_q2_split_forget(tensor->data);   // GGML_SYCL_Q2_0_SPLIT: what is written is block layout
+
     // copy through pinned memory so the device never reads mmap()ed pages directly
     // chunks pipeline on the in-order compute queue, so no drain per tensor is needed
     if (ggml_sycl_buffer_init_staging(ctx)) {
@@ -960,6 +963,7 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
     const char * src = (const char *) data;
     ggml_sycl_set_device(ctx->device);
+    ggml_sycl_q2_split_forget(tensor->data);   // GGML_SYCL_Q2_0_SPLIT: what is written is block layout
 
     if (stride_tensor != size || size > ctx->staging_slot_size || !ggml_sycl_buffer_init_staging(ctx)) {
         // dst rows not contiguous, row larger than a staging slot, or no staging: same as the generic fallback
@@ -5917,6 +5921,16 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     const size_t bytes_per_qrow = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
     const size_t src1_row_stride = (ne11 == 1) ? 0 : bytes_per_qrow;
 
+    // GGML_SYCL_Q2_0_SPLIT=1: an expert tensor re-sorted in place has its own kernel, see mmid-dnn.hpp
+    if (const uint16_t * q2_split = ggml_sycl_q2_split(ctx, src0)) {
+        if (!q2_0_fast) {
+            ggml_sycl_q2_split_fatal(ctx, "the one-token call does not qualify for the Q2_0 fast kernel");
+        }
+        ggml_sycl_mul_mat_vec_q2_0_split_id(src0->data, q2_split, src1_ddq, (const int32_t *) ids->data,
+                                            (float *) dst->data, (int) ne10, nrows, n_experts_used,
+                                            /*dst_row_stride=*/ dst->nb[1], src1_row_stride, stream);
+        return true;
+    }
     if (q2_0_fast) {
         ggml_sycl_mul_mat_vec_q2_0_fast_id(
             src0->data, src1_ddq, (const int32_t *) ids->data,
@@ -6043,6 +6057,17 @@ static bool ggml_sycl_mul_mat_id_q2_0_shared(ggml_backend_sycl_context & ctx, co
     quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>((const float *) src1->data, src1_ddq, (int) ne10,
                                                           (int) (ne11 * ne12), src1_padded_cols, stream);
 
+    // GGML_SYCL_Q2_0_SPLIT=1: the same kernel for an expert tensor re-sorted in place
+    if (const uint16_t * q2_split = ggml_sycl_q2_split(ctx, src0)) {
+        ggml_sycl_mul_mat_vec_q2_0_split_shared_id(src0->data, q2_split, src1_ddq, (const int32_t *) ids->data,
+                                                   (float *) dst->data, (int) ne10, (int) src0->ne[1], (int) ne12,
+                                                   (int) ids->ne[0], /*ids_stride_e=*/ ids->nb[0],
+                                                   /*ids_stride_t=*/ ids->nb[1], /*dst_stride_e=*/ dst->nb[1],
+                                                   /*dst_stride_t=*/ dst->nb[2],
+                                                   /*vy_stride_e=*/ (ne11 == 1) ? 0 : bytes_per_qrow,
+                                                   /*vy_stride_t=*/ (size_t) ne11 * bytes_per_qrow, stream);
+        return true;
+    }
     ggml_sycl_mul_mat_vec_q2_0_shared_id(src0->data, src1_ddq, (const int32_t *) ids->data, (float *) dst->data,
                                          (int) ne10, (int) src0->ne[1], (int) ne12, (int) ids->ne[0],
                                          /*ids_stride_e=*/ ids->nb[0], /*ids_stride_t=*/ ids->nb[1],
@@ -6241,6 +6266,10 @@ static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) 
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids = dst->src[2];
+    // GGML_SYCL_MMID_DNN=1: Q2_0 experts of a prompt batch go to oneDNN, which takes rows sorted on the host
+    if (src0->type == GGML_TYPE_Q2_0 && ggml_sycl_mmid_dnn_enabled()) {
+        return false;
+    }
     return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DEVICE) && src1->ne[2] != 1 && ggml_is_contiguous(src0) &&
            ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
@@ -6322,6 +6351,12 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     // this wait would let the next node overwrite a buffer the device is still reading
     SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
 
+    // GGML_SYCL_Q2_0_SPLIT: from here on only oneDNN can read a re-sorted expert tensor
+    const bool q2_split_main = ggml_sycl_q2_split(ctx, src0) != nullptr;
+    if (q2_split_main && ne12 == 1) {
+        ggml_sycl_q2_split_fatal(ctx, "a one-token call needs the per-expert path");
+    }
+
     ggml_tensor src0_row = *src0;
     ggml_tensor src1_row = *src1;
     ggml_tensor dst_row = *dst;
@@ -6398,6 +6433,18 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
 
         const unsigned int max_work_group_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
         assert(max_work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+
+        // GGML_SYCL_MMID_DNN=1: Q2_0 experts through oneDNN's grouped matmul, see mmid-dnn.hpp.
+        // The queue was drained above, so the host copy of the routing it reuses is free.
+        if (ggml_sycl_mmid_dnn_enabled() && skipped_row_dst.empty() && (ne11 == 1 || ne11 == n_ids) &&
+            ggml_is_contiguous(src0) &&
+            ggml_sycl_mmid_dnn(ctx, src0, src1, dst, dev_row_mapping.get(), expert_row_offsets.data(), n_as,
+                               n_routed_rows)) {
+            return;
+        }
+        if (q2_split_main) {
+            ggml_sycl_q2_split_fatal(ctx, "oneDNN did not take the batch");
+        }
 
         if (!skipped_row_dst.empty()) {
             ggml_sycl_pool_alloc<mmid_row_mapping> dev_skipped(ctx.pool(), skipped_row_dst.size());
@@ -7801,6 +7848,14 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
 
+        // GGML_SYCL_MMID_DNN_CHAIN=1: a whole expert block through oneDNN, see mmid-dnn.hpp
+        if (node->op == GGML_OP_MUL_MAT_ID && ggml_sycl_mmid_dnn_chain_enabled()) {
+            const int dnn_skip = ggml_sycl_mmid_dnn_chain(*sycl_ctx, cgraph, i);
+            if (dnn_skip > 0) {
+                i += dnn_skip;
+                continue;
+            }
+        }
         const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
         if (nodes_to_skip != 0) {
             i += nodes_to_skip;

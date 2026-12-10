@@ -144,4 +144,16 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder_shared(
 bool ggml_sycl_mul_mat_vec_q_id_supports_type(enum ggml_type src0_type);
 bool ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(enum ggml_type src0_type);
 
+// GGML_SYCL_Q2_0_SPLIT=1 (mmvq-q2split.inc): the Q2_0 one-token and shared kernels for an expert tensor that
+// was re-sorted in place (mmid-dnn.hpp): codes_base = the tensor's data, scales_base = its scales behind the codes.
+void ggml_sycl_mul_mat_vec_q2_0_split_id(const void * codes_base, const uint16_t * scales_base, const void * vy,
+                                         const int32_t * ids_dev, float * dst_base, int ncols, int nrows,
+                                         int n_experts_used, size_t dst_row_stride, size_t src1_row_stride,
+                                         dpct::queue_ptr stream);
+void ggml_sycl_mul_mat_vec_q2_0_split_shared_id(const void * codes_base, const uint16_t * scales_base, const void * vy,
+                                                const int32_t * ids_dev, float * dst_base, int ncols, int nrows,
+                                                int n_tokens, int n_used, size_t ids_stride_e, size_t ids_stride_t,
+                                                size_t dst_stride_e, size_t dst_stride_t, size_t vy_stride_e,
+                                                size_t vy_stride_t, dpct::queue_ptr stream);
+
 #endif // GGML_SYCL_MMVQ_HPP
