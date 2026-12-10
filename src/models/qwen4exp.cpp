@@ -644,8 +644,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
-    h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+    // LLAMA_QWEN4EXP_MTP_HNORM_STREAM=1: RMS of h per hc stream (over n_embd, as the ptl-qwen38 code has it) instead
+    // of over all streams at once (over n_embd*hc)
+    static const bool hnorm_stream = getenv("LLAMA_QWEN4EXP_MTP_HNORM_STREAM") != nullptr &&
+                                     atoi(getenv("LLAMA_QWEN4EXP_MTP_HNORM_STREAM")) != 0;
+    ggml_tensor * h_norm;
+    if (hnorm_stream) {
+        h_norm = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), hparams.f_norm_rms_eps);
+        h_norm = ggml_mul(ctx0, h_norm, ggml_reshape_2d(ctx0, layer.nextn.hnorm, n_embd, hc));
+    } else {
+        h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+        h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+    }
     cb(h_norm, "mtp_hnorm", il);
 
     ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
