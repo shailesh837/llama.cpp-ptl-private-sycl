@@ -8,6 +8,7 @@
 #include "llama-context.h"
 
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <sstream>
@@ -496,7 +497,10 @@ bool llama_batch_allocr::init(
             if (p0 >= 0) {
                 bool ok = true;
 
-                if (seq_pos_min(s) != p0 + 1) {
+                // LLAMA_BATCH_POS_JUMP=1: positions may jump forward here too (the DFlash drafter skips the rows of
+                // an image and goes on at the target's next text position); default: consecutive positions only
+                static const bool pos_jump = getenv("LLAMA_BATCH_POS_JUMP") != nullptr && atoi(getenv("LLAMA_BATCH_POS_JUMP")) != 0;
+                if (pos_jump ? seq_pos_min(s) <= p0 : seq_pos_min(s) != p0 + 1) {
                     ok = false;
                 }
 
