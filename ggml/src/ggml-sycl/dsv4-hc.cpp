@@ -2,6 +2,7 @@
 #include "dsv4-hc.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <type_traits>
 
 static constexpr int DSV4_HC = 4;
@@ -196,6 +197,57 @@ static void dsv4_hc_post_f32_sycl(
         });
 }
 
+// GGML_SYCL_HC_FLAT=1: the four streams of an element written by one work-item, for element strides of 1. The
+// sums are formed as in dsv4_hc_post_f32_sycl.
+static bool dsv4_hc_flat_on(void) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_SYCL_HC_FLAT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+template <bool has_comb>
+static void dsv4_hc_post4_f32_sycl(
+        const float * x, const float * residual, const float * post, const float * comb, float * dst,
+        int64_t n_embd, int64_t n_tokens,
+        int64_t sx1,
+        int64_t sr1, int64_t sr2,
+        int64_t sp0, int64_t sp1,
+        int64_t sc0, int64_t sc1, int64_t sc2,
+        int64_t sd1, int64_t sd2,
+        queue_ptr stream) {
+    stream->parallel_for(sycl::range<2>((size_t) n_tokens, (size_t) n_embd), [=](sycl::id<2> ix) {
+        const int64_t it = (int64_t) ix[0];
+        const int64_t i0 = (int64_t) ix[1];
+
+        const float   xv = x[i0 + it*sx1];
+        const float * r  = residual + i0 + it*sr2;
+        const float * p  = post + it*sp1;
+        float *       d  = dst + i0 + it*sd2;
+        const float   r0 = r[0];
+        const float   r1 = r[sr1];
+        const float   r2 = r[2*sr1];
+        const float   r3 = r[3*sr1];
+        const float   rs[DSV4_HC] = { r0, r1, r2, r3 };
+
+#pragma unroll
+        for (int idst = 0; idst < DSV4_HC; ++idst) {
+            float sum = xv * p[idst*sp0];
+            if constexpr (has_comb) {
+                const float * c = comb + idst*sc0 + it*sc2;
+#pragma unroll
+                for (int isrc = 0; isrc < DSV4_HC; ++isrc) {
+                    sum += rs[isrc] * c[isrc*sc1];
+                }
+            } else {
+                sum += rs[idst];
+            }
+            d[idst*sd1] = sum;
+        }
+    });
+}
+
 void ggml_sycl_op_dsv4_hc_pre(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
     const ggml_tensor * x       = dst->src[0];
@@ -316,6 +368,28 @@ void ggml_sycl_op_dsv4_hc_post(ggml_backend_sycl_context & ctx, ggml_tensor * ds
     const int64_t hc       = residual->ne[1];
 
     queue_ptr stream = ctx.stream();
+
+    if (dsv4_hc_flat_on() && hc == DSV4_HC && n_embd >= 1 && n_tokens >= 1 && nbx0 == sizeof(float) &&
+        nbr0 == sizeof(float) && nbd0 == sizeof(float) && dst->data != residual->data && dst->data != x->data) {
+        const auto launch4 = [&](auto has_comb) {
+            dsv4_hc_post4_f32_sycl<decltype(has_comb)::value>(
+                (const float *) x->data, (const float *) residual->data,
+                (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float *) dst->data,
+                n_embd, n_tokens,
+                nbx1 / sizeof(float),
+                nbr1 / sizeof(float), nbr2 / sizeof(float),
+                nbp0 / sizeof(float), nbp1 / sizeof(float),
+                nbc0 / sizeof(float), nbc1 / sizeof(float), nbc2 / sizeof(float),
+                nbd1 / sizeof(float), nbd2 / sizeof(float),
+                stream);
+        };
+        if (comb) {
+            launch4(std::true_type{});
+        } else {
+            launch4(std::false_type{});
+        }
+        return;
+    }
 
     const auto launch = [&](auto has_comb) {
         dsv4_hc_post_f32_sycl<decltype(has_comb)::value>(

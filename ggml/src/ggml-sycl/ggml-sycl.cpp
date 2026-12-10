@@ -11,6 +11,8 @@
 //
 
 #include <algorithm>
+#include <unordered_map>
+#include <mutex>
 #include <array>
 #include <assert.h>
 #include <atomic>
@@ -804,10 +806,13 @@ static bool ggml_backend_buffer_is_sycl(ggml_backend_buffer_t buffer) {
     return buffer->buft->iface.get_name == ggml_backend_sycl_buffer_type_get_name;
 }
 
+static void ggml_sycl_dense_bf16_drop(const void * buffer);
+
 static void
 ggml_backend_sycl_buffer_free_buffer(ggml_backend_buffer_t buffer) try {
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
+    ggml_sycl_dense_bf16_drop(buffer);
 
     delete ctx;
 }
@@ -3279,6 +3284,180 @@ catch (sycl::exception const &exc) {
 static constexpr int64_t SYCL_F32_DNNL_MIN_GEMM_FLOPS = 256 * 256 * 256;
 #endif
 
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16) && !defined(GGML_SYCL_F16)
+// GGML_SYCL_DENSE_BF16=N (src1 columns, 0 or unset = off): a dense multiply of quantized weights with at least N
+// columns of f32 src1 does not dequantize the weights to f32 on every call (the f32 route below). It keeps a bf16
+// copy of the weight matrix, made on first use with the same dequantization and rounded to nearest even, and
+// multiplies that with src1 rounded to bf16. Only with GGML_SYCL_DNNL_FPMATH=bf16, where the f32 route multiplies
+// with bf16 operands too. Memory: 2 bytes per weight.
+// GGML_SYCL_DENSE_BF16_CHECK=1: compare the first results with the f32 route and with exact sums on the host.
+// GGML_SYCL_DENSE_BF16_ANY=1: also tensors that are no model weights, with a copy per call (backend tests).
+struct ggml_sycl_dense_bf16_entry {
+    void *       data;
+    size_t       n;
+    ggml_type    type;
+    const void * buffer;
+    sycl::queue  q;
+};
+static std::mutex                                                   g_dense_bf16_mtx;
+static std::unordered_map<const void *, ggml_sycl_dense_bf16_entry> g_dense_bf16;
+static size_t                                                       g_dense_bf16_bytes = 0;
+
+static int ggml_sycl_dense_bf16_env(const char * name) {
+    const char * e = getenv(name);
+    return e != nullptr ? atoi(e) : 0;
+}
+static int ggml_sycl_dense_bf16_min_cols() {
+    static const int n = ggml_sycl_dense_bf16_env("GGML_SYCL_DENSE_BF16");
+    return n;
+}
+static bool ggml_sycl_dense_bf16_any() {
+    static const bool b = ggml_sycl_dense_bf16_env("GGML_SYCL_DENSE_BF16_ANY") != 0;
+    return b;
+}
+static bool ggml_sycl_dense_bf16_check() {
+    static const bool b = ggml_sycl_dense_bf16_env("GGML_SYCL_DENSE_BF16_CHECK") != 0;
+    return b;
+}
+static bool ggml_sycl_dnnl_fpmath_bf16() {
+    static const bool b = [] {
+        const char * e = getenv("GGML_SYCL_DNNL_FPMATH");
+        return e != nullptr && strcmp(e, "bf16") == 0;
+    }();
+    return b;
+}
+
+static void ggml_sycl_dense_bf16_drop(const void * buffer) {
+    std::lock_guard<std::mutex> lock(g_dense_bf16_mtx);
+    for (auto it = g_dense_bf16.begin(); it != g_dense_bf16.end();) {
+        if (it->second.buffer == buffer) {
+            ggml_sycl_free_device(it->second.data, it->second.q);
+            g_dense_bf16_bytes -= it->second.n * 2;
+            it = g_dense_bf16.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+// the bf16 copy of the quantized matrix src0 (rows x ne[0]), or nullptr; owned: the caller frees it after use
+static sycl::ext::oneapi::bfloat16 * ggml_sycl_dense_bf16_get(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                                              ggml_tensor * dst, const char * src0_dd_i, int64_t rows,
+                                                              const queue_ptr & stream, bool & owned) {
+    using bf16_t = sycl::ext::oneapi::bfloat16;
+    const bool   weights = src0->buffer != nullptr &&
+                           ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    const size_t n       = (size_t) rows * src0->ne[0];
+    owned = !weights;
+    if (!weights && !ggml_sycl_dense_bf16_any()) {
+        return nullptr;
+    }
+    if (weights) {
+        std::lock_guard<std::mutex> lock(g_dense_bf16_mtx);
+        const auto it = g_dense_bf16.find(src0_dd_i);
+        if (it != g_dense_bf16.end()) {
+            const ggml_sycl_dense_bf16_entry & e = it->second;
+            // another tensor at this address is left to the f32 route
+            return e.n == n && e.type == src0->type && e.buffer == src0->buffer ? (bf16_t *) e.data : nullptr;
+        }
+    }
+    const to_fp32_sycl_t to_fp32 = ggml_get_to_fp32_sycl(src0->type, dst);
+    if (to_fp32 == nullptr) {
+        return nullptr;
+    }
+    bf16_t * w = (bf16_t *) ggml_sycl_malloc_device(n * sizeof(bf16_t), *stream);
+    if (w == nullptr) {
+        return nullptr;
+    }
+    {
+        ggml_sycl_pool_alloc<float> w32(ctx.pool(), n);
+        to_fp32(src0_dd_i, w32.get(), n, stream);
+        ggml_get_to_bf16_sycl(GGML_TYPE_F32, dst)(w32.get(), w, n, stream);
+        stream->wait();
+    }
+    if (weights) {
+        std::lock_guard<std::mutex> lock(g_dense_bf16_mtx);
+        g_dense_bf16[src0_dd_i] = { w, n, src0->type, src0->buffer, *stream };
+        const size_t before = g_dense_bf16_bytes;
+        g_dense_bf16_bytes += n * 2;
+        if (before == 0 || (before >> 29) != (g_dense_bf16_bytes >> 29)) {
+            GGML_LOG_WARN("%s: bf16 copies of %zu dense weight matrices, %.2f GB\n", __func__, g_dense_bf16.size(),
+                          g_dense_bf16_bytes / 1073741824.0);
+        }
+    }
+    return w;
+}
+
+// GGML_SYCL_DENSE_BF16_CHECK: the result in dst against the f32 route, and both against sums in double on the host
+// with the f32 operands and with the operands rounded to bf16 (256 sampled elements)
+static void ggml_sycl_dense_bf16_compare(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, ggml_tensor * dst,
+                                         const char * src0_dd_i, const float * src1_ddf_i, const float * dst_dd_i,
+                                         int64_t rows, int64_t cols, int64_t ne10, const queue_ptr & stream) {
+    static std::atomic<int> left{ 24 };
+    if (left.fetch_sub(1) <= 0) {
+        return;
+    }
+    const size_t       nd = (size_t) rows * cols;
+    std::vector<float> a(nd), b(nd), w((size_t) rows * ne10), x((size_t) cols * ne10);
+    stream->wait();
+    stream->memcpy(a.data(), dst_dd_i, nd * sizeof(float)).wait();
+    stream->memcpy(x.data(), src1_ddf_i, x.size() * sizeof(float)).wait();
+    {
+        ggml_sycl_pool_alloc<float> w32(ctx.pool(), w.size());
+        ggml_sycl_pool_alloc<float> ref(ctx.pool(), nd);
+        ggml_get_to_fp32_sycl(src0->type, dst)(src0_dd_i, w32.get(), w.size(), stream);
+        DnnlGemmWrapper::row_gemm(ctx, rows, cols, ne10, w32.get(), DnnlGemmWrapper::to_dt<float>(), src1_ddf_i,
+                                  DnnlGemmWrapper::to_dt<float>(), ref.get(), DnnlGemmWrapper::to_dt<float>(), stream);
+        stream->wait();
+        stream->memcpy(b.data(), ref.get(), nd * sizeof(float)).wait();
+        stream->memcpy(w.data(), w32.get(), w.size() * sizeof(float)).wait();
+    }
+    double d2 = 0.0, b2 = 0.0, dmax = 0.0;
+    for (size_t i = 0; i < nd; ++i) {
+        const double d = (double) a[i] - (double) b[i];
+        d2 += d * d;
+        b2 += (double) b[i] * (double) b[i];
+        dmax = std::max(dmax, std::fabs(d));
+    }
+    // round to nearest even, as the bf16 conversion does
+    const auto rne = [](float f) {
+        uint32_t u;
+        memcpy(&u, &f, sizeof(u));
+        u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+        memcpy(&f, &u, sizeof(u));
+        return f;
+    };
+    double e[4] = { 0.0, 0.0, 0.0, 0.0 }; // new - f32 sum, plain - f32 sum, new - bf16 sum, plain - bf16 sum
+    double s2   = 0.0;
+    for (int i = 0; i < 256; ++i) {
+        const size_t r = ((size_t) i * 2654435761u) % (size_t) rows;
+        const size_t c = ((size_t) i * 40503u + 7) % (size_t) cols;
+        double s32 = 0.0, s16 = 0.0;
+        for (int64_t k = 0; k < ne10; ++k) {
+            const float wv = w[r * ne10 + k];
+            const float xv = x[c * ne10 + k];
+            s32 += (double) wv * (double) xv;
+            s16 += (double) rne(wv) * (double) rne(xv);
+        }
+        const double av = a[c * rows + r];
+        const double bv = b[c * rows + r];
+        e[0] += (av - s32) * (av - s32);
+        e[1] += (bv - s32) * (bv - s32);
+        e[2] += (av - s16) * (av - s16);
+        e[3] += (bv - s16) * (bv - s16);
+        s2   += s32 * s32;
+    }
+    const double rs = std::sqrt(s2) + 1e-30;
+    GGML_LOG_WARN("%s: %s %lldx%lld, %lld columns: new - plain route %.3g of the result (max abs %.3g); against the exact "
+                  "f32 sums: new %.3g, plain %.3g; against the exact sums of bf16 operands: new %.3g, plain %.3g\n",
+                  __func__, ggml_type_name(src0->type), (long long) ne10, (long long) rows, (long long) cols,
+                  std::sqrt(d2 / (b2 + 1e-30)), dmax, std::sqrt(e[0]) / rs, std::sqrt(e[1]) / rs, std::sqrt(e[2]) / rs,
+                  std::sqrt(e[3]) / rs);
+}
+#else
+static void ggml_sycl_dense_bf16_drop(const void * /*buffer*/) {}
+#endif
+
 inline void ggml_sycl_op_mul_mat_sycl(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
@@ -3351,6 +3530,43 @@ inline void ggml_sycl_op_mul_mat_sycl(
                                      row_diff, src1_ncols, ne10, ldc, ctx.pool(), stream)) {
         return;
     }
+
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16) && !defined(GGML_SYCL_F16)
+    // GGML_SYCL_DENSE_BF16: a kept bf16 copy of the weights in place of a dequantization to f32 on every call
+    if (ggml_sycl_dense_bf16_min_cols() > 0 && src1_ncols >= ggml_sycl_dense_bf16_min_cols() &&
+        ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) &&
+        row_diff == src0->ne[1] && ggml_sycl_dnnl_fpmath_bf16() && g_ggml_sycl_enable_dnn &&
+        // few rows: the dequantization is cheap and the bf16 pass over src1 costs more than it saves
+        4 * row_diff >= src1_ncols &&
+        ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) &&
+        (int64_t) row_diff * src1_ncols * ne10 >= SYCL_F32_DNNL_MIN_GEMM_FLOPS &&
+        (ggml_sycl_src1_prec(dst) == GGML_PREC_UNDEFINED || ggml_sycl_src1_prec(dst) >= GGML_PREC_BF16)) {
+        using bf16_t = sycl::ext::oneapi::bfloat16;
+        bool     owned = false;
+        bf16_t * w     = ggml_sycl_dense_bf16_get(ctx, src0, dst, src0_dd_i, row_diff, stream, owned);
+        if (w != nullptr) {
+            {
+                ggml_sycl_pool_alloc<bf16_t> src1_as_bf16(ctx.pool(), src1_ncols*ne10);
+                ggml_get_to_bf16_sycl(GGML_TYPE_F32, dst)(src1_ddf_i, src1_as_bf16.get(), src1_ncols*ne10, stream);
+                DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10, w, DnnlGemmWrapper::to_dt<bf16_t>(),
+                                          src1_as_bf16.get(), DnnlGemmWrapper::to_dt<bf16_t>(),
+                                          dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream);
+                if (owned || ggml_sycl_dense_bf16_check()) {
+                    stream->wait();
+                }
+            }
+            if (ggml_sycl_dense_bf16_check()) {
+                ggml_sycl_dense_bf16_compare(ctx, src0, dst, src0_dd_i, src1_ddf_i, dst_dd_i, row_diff, src1_ncols, ne10, stream);
+            }
+            if (owned) {
+                ggml_sycl_free_device(w, *stream);
+            }
+            GGML_UNUSED(src1_ddq_i);
+            GGML_UNUSED(src1_padded_row_size);
+            return;
+        }
+    }
+#endif
 
     // the f16 route converts src1 to f16 [TAG_GGML_PREC]
     use_fp16 = use_fp16 && ggml_sycl_src1_f16_ok(dst);
@@ -7083,9 +7299,448 @@ static void ggml_sycl_optime_graph_end() {
     unlink("/dev/shm/ggml_optime_dump");
 }
 
+// GGML_SYCL_MOE_WSUM=1: mul(experts [n_embd, n_used, T], weights [1, n_used, T]) + the views of its result + the chain
+// of adds over them (build_moe_ffn: add(...add(add(v0, v1), v2)..., v_last)) as one pass from the unweighted experts
+// and the weights. The products are added in the order of the chain. The mul is the node at i; every node up to the
+// last add must be one of its views or an add of the chain, and the output must not share memory with the sources.
+// Returns the number of following nodes to skip (0 = no fusion).
+template <int N>
+static void ggml_sycl_moe_wsum_launch(dpct::queue_ptr stream, const float * ex, const float * w, float * out, size_t n_embd,
+                                      size_t n_tokens, size_t ex1, size_t ex2, size_t w1, size_t w2, int n_used) {
+    stream->parallel_for(sycl::range<2>(n_tokens, n_embd), [=](sycl::id<2> ix) {
+// the same f32 operations as the mul and the adds: no fused multiply-add, no reordering
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+        const size_t  t  = ix[0];
+        const size_t  c  = ix[1];
+        const float * e  = ex + t * ex2 + c;
+        const float * wt = w + t * w2;
+        float         acc = e[0] * wt[0];
+        if constexpr (N > 0) {
+#pragma unroll
+            for (int k = 1; k < N; ++k) {
+                acc += e[k * ex1] * wt[k * w1];
+            }
+        } else {
+            for (int k = 1; k < n_used; ++k) {
+                acc += e[k * ex1] * wt[k * w1];
+            }
+        }
+        out[t * n_embd + c] = acc;
+    });
+}
+
+static int ggml_sycl_try_moe_wsum(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const int on = [] {
+        const char * e = getenv("GGML_SYCL_MOE_WSUM");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    const ggml_tensor * mul = cgraph->nodes[i];
+    if (on <= 0 || !g_ggml_sycl_enable_fusion || mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 ||
+        (mul->flags & GGML_TENSOR_FLAG_OUTPUT) || mul->ne[1] < 2 || mul->ne[2] < 1 || mul->src[1] == nullptr ||
+        mul->src[1]->ne[0] != 1 || mul->src[1]->ne[1] != mul->ne[1]) {
+        return 0;
+    }
+    // GGML_SYCL_MOE_WSUM=2: the first decisions go to the log
+    static int n_said = 0;
+    const auto said = [&](const char * what, int at) {
+        if (on >= 2 && n_said < 40) {
+            n_said++;
+            GGML_LOG_WARN("moe_wsum: node %d [%lld,%lld,%lld]: %s (at node %d)\n", i, (long long) mul->ne[0],
+                          (long long) mul->ne[1], (long long) mul->ne[2], what, at);
+        }
+        return 0;
+    };
+    const ggml_tensor * ex = mul->src[0];
+    const ggml_tensor * w  = mul->src[1];
+    const int64_t n_embd = mul->ne[0];
+    const int64_t n_used = mul->ne[1];
+    const int64_t n_tok  = mul->ne[2];
+    constexpr int max_used = 16;
+    if (ex == nullptr || w == nullptr || ex->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || mul->ne[3] != 1 ||
+        n_used < 2 || n_used > max_used || n_embd < 2 || !ggml_are_same_shape(ex, mul) || !ggml_is_contiguous(ex) ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(mul) || w->ne[0] != 1 || w->ne[1] != n_used || w->ne[2] != n_tok ||
+        w->ne[3] != 1 || ex->data == nullptr || w->data == nullptr || ggml_node_get_use_count(cgraph, i) != n_used) {
+        return said("shape, layout or use count", i);
+    }
+    const ggml_tensor * views[max_used] = {};
+    const ggml_tensor * prev            = nullptr; // the last add of the chain so far
+    int                 n_views         = 0;
+    int                 n_adds          = 0;
+    int                 last            = -1;
+    for (int j = i + 1; j < cgraph->n_nodes && n_adds < n_used - 1; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_VIEW && n->src[0] == mul) {
+            const int64_t k = n->view_offs / mul->nb[1];
+            if (n->view_src != mul || n->view_offs % mul->nb[1] != 0 || k >= n_used || views[k] != nullptr ||
+                n->ne[0] != n_embd || n->ne[1] != n_tok || n->ne[2] != 1 || n->ne[3] != 1 || n->nb[1] != mul->nb[2] ||
+                (n->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, j) != 1) {
+                return said("a view of another kind", j);
+            }
+            views[k] = n;
+            n_views++;
+            continue;
+        }
+        if (n->op != GGML_OP_ADD || n->type != GGML_TYPE_F32) {
+            return said("another node between the mul and the last add", j);
+        }
+        // add number n_adds + 1 of the chain: (v0 or the previous add) + v[n_adds + 1]
+        const ggml_tensor * lhs = n_adds == 0 ? views[0] : prev;
+        const ggml_tensor * rhs = views[n_adds + 1];
+        if (lhs == nullptr || rhs == nullptr || n->src[0] != lhs || n->src[1] != rhs) {
+            return said("an add that is not the next of the chain", j);
+        }
+        if (n_adds < n_used - 2 && ((n->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, j) != 1)) {
+            return said("a partial sum with another use", j);
+        }
+        prev = n;
+        last = j;
+        n_adds++;
+    }
+    if (n_adds != n_used - 1 || n_views != n_used || prev == nullptr || prev->data == nullptr || !ggml_is_contiguous(prev) ||
+        prev->ne[0] != n_embd || prev->ne[1] != n_tok) {
+        return said("chain not complete", last);
+    }
+    const auto overlaps = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * x0 = (const char *) x->data;
+        const char * y0 = (const char *) y->data;
+        return x0 < y0 + ggml_nbytes(y) && y0 < x0 + ggml_nbytes(x);
+    };
+    if (overlaps(prev, ex)) {
+        return said("the sum shares memory with the experts", last);
+    }
+    const float * exd = (const float *) ex->data;
+    const float * wd  = (const float *) w->data;
+    float *       od  = (float *) prev->data;
+    const size_t  ex1 = ex->nb[1] / sizeof(float), ex2 = ex->nb[2] / sizeof(float);
+    const size_t  w1  = w->nb[1] / sizeof(float), w2 = w->nb[2] / sizeof(float);
+    // the weights are small: when the sum was given their memory, they are read from a copy
+    ggml_sycl_pool_alloc<float> w_copy(ctx.pool());
+    if (overlaps(prev, w)) {
+        const size_t nw = (size_t) ggml_nelements(w);
+        float *      wc = w_copy.alloc(nw);
+        ctx.stream()->memcpy(wc, wd, nw * sizeof(float));
+        wd = wc;
+    }
+    said("fused", last);
+    if (n_used == 8) {
+        ggml_sycl_moe_wsum_launch<8>(ctx.stream(), exd, wd, od, n_embd, n_tok, ex1, ex2, w1, w2, 8);
+    } else {
+        ggml_sycl_moe_wsum_launch<0>(ctx.stream(), exd, wd, od, n_embd, n_tok, ex1, ex2, w1, w2, (int) n_used);
+    }
+    return last - i;
+}
+
+static int ggml_sycl_conv_cols_level() {
+    static const int level = [] {
+        const char * e = getenv("GGML_SYCL_CONV_COLS");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    return level;
+}
+
+static bool ggml_sycl_mem_overlap(const void * a, size_t na, const void * b, size_t nb) {
+    const char * a0 = (const char *) a;
+    const char * b0 = (const char *) b;
+    return a0 < b0 + nb && b0 < a0 + na;
+}
+
+// the tensor whose memory t reads: a view's source, else t
+static const ggml_tensor * ggml_sycl_conv_split_base(const ggml_tensor * t) {
+    return t->view_src != nullptr ? t->view_src : t;
+}
+
+// true when writing t may change values that x reads. Two views of one tensor with the same column spacing do not
+// touch each other when their value ranges inside a column are apart.
+static bool ggml_sycl_conv_split_clobbers(const ggml_tensor * t, const ggml_tensor * x) {
+    const ggml_tensor * tb = ggml_sycl_conv_split_base(t);
+    const ggml_tensor * xb = ggml_sycl_conv_split_base(x);
+    if (tb->data == nullptr || t->data == nullptr || xb->data == nullptr || x->data == nullptr) {
+        return true;
+    }
+    if (!ggml_sycl_mem_overlap(tb->data, ggml_nbytes(tb), xb->data, ggml_nbytes(xb))) {
+        return false;
+    }
+    const size_t period = x->nb[1];
+    if (tb != xb || t->type != x->type || t->nb[0] != x->nb[0] || t->nb[1] != period || period == 0 ||
+        t->nb[2] % period != 0 || x->nb[2] % period != 0 || t->ne[3] != 1 || x->ne[3] != 1) {
+        return true;
+    }
+    const size_t off_t = (size_t) ((const char *) t->data - (const char *) xb->data) % period;
+    const size_t off_x = (size_t) ((const char *) x->data - (const char *) xb->data) % period;
+    const size_t len_t = (size_t) t->ne[0] * t->nb[0];
+    const size_t len_x = (size_t) x->ne[0] * x->nb[0];
+    if (off_t + len_t > period || off_x + len_x > period) {
+        return true;
+    }
+    return !(off_t >= off_x + len_x || off_x >= off_t + len_t);
+}
+
+// GGML_SYCL_CONV_COLS=3: the first decisions about the conv without its concat go to the log
+static int ggml_sycl_conv_split_said(const char * what, int i, int at) {
+    static int n_said = 0;
+    if (ggml_sycl_conv_cols_level() >= 3 && n_said < 400) {
+        n_said++;
+        GGML_LOG_WARN("conv_split: concat at node %d: %s (at node %d)\n", i, what, at);
+    }
+    return 0;
+}
+
+// GGML_SYCL_CONV_COLS=1: cont(transpose(cols)) + ssm_conv [+ add] [+ silu], the conv input as rs replay builds it
+// (build_conv_state_replay). The conv runs straight from cols at the place of the cont, so cols is read while it
+// is still valid; the conv must be the next node that computes, and its output must not share memory with cols.
+// Returns the number of following nodes to skip (0 = no fusion).
+// split: the concat that built cols and was not run (GGML_SYCL_CONV_COLS=2, ggml_sycl_try_conv_split); dry: only
+// tell whether the fusion would be taken.
+static int ggml_sycl_try_conv_cols(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i,
+                                   const ggml_tensor * split = nullptr, bool dry = false) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_SYCL_CONV_COLS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const ggml_tensor * cont = cgraph->nodes[i];
+    if (!on || !g_ggml_sycl_enable_fusion || cont->op != GGML_OP_CONT || cont->type != GGML_TYPE_F32 ||
+        (cont->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    const ggml_tensor * tr = cont->src[0];
+    if (tr == nullptr || tr->op != GGML_OP_TRANSPOSE || tr->src[0] == nullptr) {
+        return 0;
+    }
+    const ggml_tensor * cols = tr->src[0];
+    if (cols->type != GGML_TYPE_F32 || cols->data == nullptr || cols->ne[3] != 1 || !ggml_is_contiguous(cols) ||
+        ggml_node_get_use_count(cgraph, i) != 1) {
+        return 0;
+    }
+    int j = i + 1;
+    while (j < cgraph->n_nodes &&
+           (ggml_sycl_is_view_or_noop(cgraph->nodes[j]) || (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * conv = cgraph->nodes[j];
+    if (conv->op != GGML_OP_SSM_CONV || conv->src[0] != cont || conv->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    const ggml_tensor * w = conv->src[1];
+    if (w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[0] != 4 || w->ne[1] != cols->ne[0] ||
+        conv->ne[0] != cols->ne[0] || cols->ne[1] != conv->ne[1] + 3 || cols->ne[2] != conv->ne[2] || conv->ne[3] != 1) {
+        return 0;
+    }
+    ggml_tensor * add  = nullptr;
+    ggml_tensor * silu = nullptr;
+    int           last = j;
+    if (ggml_sycl_can_fuse(cgraph, j, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+        add  = cgraph->nodes[j + 1];
+        silu = cgraph->nodes[j + 2];
+        last = j + 2;
+    } else if (ggml_sycl_can_fuse(cgraph, j, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+        silu = cgraph->nodes[j + 1];
+        last = j + 1;
+    }
+    const ggml_tensor * out = silu != nullptr ? silu : conv;
+    const char *        c0  = (const char *) cols->data;
+    const char *        o0  = (const char *) out->data;
+    if (o0 == nullptr) {
+        return 0;
+    }
+    const bool out_in_cols = c0 < o0 + ggml_nbytes(out) && o0 < c0 + ggml_nbytes(cols);
+    if (out_in_cols && split == nullptr) {
+        return 0;
+    }
+    if (split != nullptr) {
+        // cols is not built: the conv reads the history columns and the new tokens where they are
+        const ggml_tensor * x = split->src[1];
+        if (cols != split || silu == nullptr || !ggml_is_contiguous(silu)) {
+            return ggml_sycl_conv_split_said("no silu after the conv", i, last);
+        }
+        const ggml_tensor * x_b = ggml_sycl_conv_split_base(x);
+        if (ggml_sycl_mem_overlap(o0, ggml_nbytes(out), x_b->data, ggml_nbytes(x_b))) {
+            return ggml_sycl_conv_split_said(o0 == (const char *) x_b->data ?
+                                                 "the conv output is in the memory of the new tokens (same start)" :
+                                                 "the conv output shares memory with the new tokens",
+                                             i, last);
+        }
+        // The conv reads only the three history columns from cols (copied into its head at the place of the concat).
+        // When its output lies in the memory of cols, they move to the last three columns of cols first: the stored
+        // columns there were read by the state store before the cont, and the output must leave them alone.
+        // GGML_SYCL_CONV_COLS=4 (tests): always move, and overwrite the rest of cols with NaN bit patterns.
+        const bool    move = out_in_cols || ggml_sycl_conv_cols_level() >= 4;
+        const int64_t n_t  = conv->ne[1];
+        const size_t  n_h  = 3 * cols->nb[1];
+        if (move) {
+            for (int64_t s = 0; s < cols->ne[2]; ++s) {
+                if (ggml_sycl_mem_overlap(o0, ggml_nbytes(out), c0 + s * cols->nb[2] + n_t * cols->nb[1], n_h)) {
+                    return ggml_sycl_conv_split_said("the conv output covers the last columns of cols", i, last);
+                }
+            }
+        }
+        if (!dry) {
+            ggml_tensor hist = *split;
+            if (move) {
+                for (int64_t s = 0; s < cols->ne[2]; ++s) {
+                    char * seq = (char *) cols->data + s * cols->nb[2];
+                    ctx.stream()->memcpy(seq + n_t * cols->nb[1], seq, n_h);
+                    if (ggml_sycl_conv_cols_level() >= 4) {
+                        ctx.stream()->memset(seq, 0xff, (size_t) n_t * cols->nb[1]);
+                    }
+                }
+                hist.data = (char *) split->data + n_t * split->nb[1];
+                ggml_sycl_conv_split_said(out_in_cols ? "the history moved, the output is in cols" : "the history moved (test mode)",
+                                          i, last);
+            }
+            ggml_sycl_ssm_conv_split(ctx, &hist, x, conv, add, silu);
+        }
+        return last - i;
+    }
+    if (!dry) {
+        ggml_sycl_ssm_conv_cols(ctx, cols, conv, add, silu);
+    }
+    return last - i;
+}
+
+// GGML_SYCL_CONV_COLS=2: cols = concat(hist [d_inner, 3, n_s], x [d_inner, n_t, n_s], dim 1) as rs replay builds it
+// (build_conv_state_replay), read by cont(transpose(cols)) for the conv and by one view of its last columns that is
+// copied into the state. When the conv at the cont is fused (above), cols is not built: the columns of the view are
+// copied from x at the place of the concat, and the conv reads hist and x at the place of the cont. For that, hist
+// and x must still hold their values there: every node in between that computes must not write into their memory
+// and must not read cols. Returns the index of the cont (0 = the concat runs as usual).
+static int ggml_sycl_try_conv_split(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    if (ggml_sycl_conv_cols_level() < 2 || !g_ggml_sycl_enable_fusion) {
+        return 0;
+    }
+    const ggml_tensor * concat = cgraph->nodes[i];
+    if (concat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(concat, 0) != 1 || concat->type != GGML_TYPE_F32 ||
+        (concat->flags & GGML_TENSOR_FLAG_OUTPUT) || concat->ne[3] != 1 || !ggml_is_contiguous(concat) ||
+        concat->data == nullptr || concat->src[0] == nullptr || concat->src[1] == nullptr) {
+        return 0;
+    }
+    const ggml_tensor * hist = concat->src[0];
+    const ggml_tensor * x    = concat->src[1];
+    const int64_t       C    = concat->ne[0];
+    const int64_t       T    = x->ne[1];
+    const int64_t       S    = concat->ne[2];
+    if (hist->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || hist->ne[0] != C || hist->ne[1] != 3 || hist->ne[2] != S ||
+        hist->ne[3] != 1 || x->ne[0] != C || T < 3 || x->ne[2] != S || x->ne[3] != 1 || hist->data == nullptr ||
+        x->data == nullptr || C < 1 || C > INT32_MAX - 255 || T > INT32_MAX - 7 || S < 1 || S > INT32_MAX) {
+        return 0;
+    }
+    // columns of contiguous values; the columns themselves may be spaced (views)
+    const size_t fs = sizeof(float);
+    if (hist->nb[0] != fs || x->nb[0] != fs || hist->nb[1] % fs != 0 || hist->nb[2] % fs != 0 || x->nb[1] % fs != 0 ||
+        x->nb[2] % fs != 0 || hist->nb[1] < (size_t) C * fs || x->nb[1] < (size_t) C * fs) {
+        return ggml_sycl_conv_split_said("strides of the sources", i, i);
+    }
+    if (ggml_node_get_use_count(cgraph, i) != 2) {
+        return ggml_sycl_conv_split_said("cols has other readers", i, i);
+    }
+
+    const ggml_tensor * tail     = nullptr;
+    const ggml_tensor * tr       = nullptr;
+    const ggml_tensor * cpy      = nullptr;
+    int                 cont_idx = 0;
+    const int           end      = std::min(cgraph->n_nodes, i + 64);
+    for (int j = i + 1; j < end && cont_idx == 0; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_VIEW && n->src[0] == concat) {
+            if (tail != nullptr || n->view_src != concat || (n->flags & GGML_TENSOR_FLAG_OUTPUT) || n->type != GGML_TYPE_F32 ||
+                n->ne[0] != C || n->ne[2] != S || n->ne[3] != 1 || n->nb[0] != concat->nb[0] || n->nb[1] != concat->nb[1] ||
+                n->nb[2] != concat->nb[2] || n->view_offs % concat->nb[1] != 0 || ggml_node_get_use_count(cgraph, j) != 1) {
+                return ggml_sycl_conv_split_said("a view of cols of another kind", i, j);
+            }
+            const int64_t k = (int64_t) (n->view_offs / concat->nb[1]);
+            if (k < 3 || k + n->ne[1] > 3 + T) {
+                return ggml_sycl_conv_split_said("the stored columns reach into the history", i, j);
+            }
+            tail = n;
+        } else if (n->op == GGML_OP_TRANSPOSE && n->src[0] == concat) {
+            if (tr != nullptr || ggml_node_get_use_count(cgraph, j) != 1) {
+                return ggml_sycl_conv_split_said("a second transpose of cols", i, j);
+            }
+            tr = n;
+        } else if (n->op == GGML_OP_CPY && tail != nullptr && n->src[0] == tail) {
+            const ggml_tensor * dst  = n->src[1];
+            const ggml_tensor * base = dst != nullptr ? ggml_sycl_conv_split_base(dst) : nullptr;
+            if (cpy != nullptr || base == nullptr || base->data == nullptr || ggml_sycl_conv_split_clobbers(dst, x) ||
+                ggml_sycl_mem_overlap(base->data, ggml_nbytes(base), concat->data, ggml_nbytes(concat))) {
+                return ggml_sycl_conv_split_said("the state store writes into the conv's sources", i, j);
+            }
+            cpy = n;
+        } else if (n->op == GGML_OP_CONT && tr != nullptr && n->src[0] == tr) {
+            cont_idx = j;
+        } else {
+            // any other node: it must not read cols, and when it computes, it must not write into hist or x
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                const ggml_tensor * src = n->src[k];
+                if (src != nullptr && (src == concat || src->view_src == concat)) {
+                    return ggml_sycl_conv_split_said("another reader of cols", i, j);
+                }
+            }
+            if (n->view_src == concat) {
+                return ggml_sycl_conv_split_said("another view of cols", i, j);
+            }
+            if (ggml_sycl_is_view_or_noop(n) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                continue;
+            }
+            // a cpy writes into its second source
+            if (ggml_sycl_conv_split_clobbers(n, x) ||
+                (n->op == GGML_OP_CPY && n->src[1] != nullptr && ggml_sycl_conv_split_clobbers(n->src[1], x))) {
+                ggml_sycl_conv_split_said(ggml_op_name(n->op), i, j);
+                return ggml_sycl_conv_split_said("a node in between writes into the new tokens", i, j);
+            }
+        }
+    }
+    if (cont_idx == 0 || tail == nullptr || cpy == nullptr) {
+        return ggml_sycl_conv_split_said("no cont of the transposed cols, or no state store before it", i, i);
+    }
+    // spaced columns are copied one by one: only for the few columns of a committed window
+    const bool x_dense = x->nb[1] == (size_t) C * fs;
+    if (!x_dense && tail->ne[1] > 8) {
+        return ggml_sycl_conv_split_said("many stored columns from spaced columns", i, i);
+    }
+    if (ggml_sycl_try_conv_cols(ctx, cgraph, cont_idx, concat, /*dry=*/true) <= 0) {
+        return ggml_sycl_conv_split_said("the conv at the cont is not fused", i, cont_idx);
+    }
+
+    // the columns that the state store reads are the last columns of x
+    const int64_t k       = (int64_t) (tail->view_offs / concat->nb[1]);
+    const size_t  n_bytes = (size_t) tail->ne[1] * (size_t) C * sizeof(float);
+    // the history columns go into the head of cols, where they stay as they are up to the conv
+    for (int64_t s = 0; s < S; ++s) {
+        char *       to   = (char *) concat->data + s * concat->nb[2];
+        const char * from = (const char *) hist->data + s * hist->nb[2];
+        if (hist->nb[1] == (size_t) C * fs) {
+            ctx.stream()->memcpy(to, from, 3 * (size_t) C * fs);
+        } else {
+            for (int64_t c = 0; c < 3; ++c) {
+                ctx.stream()->memcpy(to + c * concat->nb[1], from + c * hist->nb[1], (size_t) C * fs);
+            }
+        }
+    }
+    for (int64_t s = 0; s < S; ++s) {
+        char *       to   = (char *) concat->data + s * concat->nb[2] + k * concat->nb[1];
+        const char * from = (const char *) x->data + s * x->nb[2] + (k - 3) * x->nb[1];
+        if (x_dense) {
+            ctx.stream()->memcpy(to, from, n_bytes);
+        } else {
+            for (int64_t c = 0; c < tail->ne[1]; ++c) {
+                ctx.stream()->memcpy(to + c * concat->nb[1], from + c * x->nb[1], (size_t) C * fs);
+            }
+        }
+    }
+    ggml_sycl_conv_split_said("taken", i, cont_idx);
+    return cont_idx;
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_conv_window_match conv_window;
+    const ggml_tensor *         conv_split_concat = nullptr; // a concat that was not run (GGML_SYCL_CONV_COLS=2)
+    int                         conv_split_cont   = -1;
     for (int i = 0; i < cgraph->n_nodes; i++) {
+        // the conv of a concat that was not run must be reached at its cont
+        GGML_ASSERT(conv_split_concat == nullptr || i <= conv_split_cont);
         ggml_tensor * node = cgraph->nodes[i];
         if (ggml_sycl_is_view_or_noop(node)) {
             continue;
@@ -7095,6 +7750,15 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         if (g_optime.enabled) {
             ggml_sycl_optime_mark(sycl_ctx, node);
+        }
+
+        if (conv_split_concat == nullptr && node->op == GGML_OP_CONCAT) {
+            const int cont_idx = ggml_sycl_try_conv_split(*sycl_ctx, cgraph, i);
+            if (cont_idx > 0) {
+                conv_split_concat = node;
+                conv_split_cont   = cont_idx;
+                continue;
+            }
         }
 
         // Run the window and cache updates at the convolution.
@@ -7111,6 +7775,28 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 ggml_sycl_ssm_conv_window(*sycl_ctx, conv_window);
                 i           = conv_window.last_idx;
                 conv_window = {};
+                continue;
+            }
+        }
+
+        if (node->op == GGML_OP_MUL) {
+            const int moe_wsum_skip = ggml_sycl_try_moe_wsum(*sycl_ctx, cgraph, i);
+            if (moe_wsum_skip > 0) {
+                i += moe_wsum_skip;
+                continue;
+            }
+        }
+        if (node->op == GGML_OP_CONT) {
+            const bool split          = conv_split_concat != nullptr && i == conv_split_cont;
+            const int  conv_cols_skip = ggml_sycl_try_conv_cols(*sycl_ctx, cgraph, i, split ? conv_split_concat : nullptr);
+            if (split) {
+                // the concat was not run on the strength of this fusion
+                GGML_ASSERT(conv_cols_skip > 0);
+                conv_split_concat = nullptr;
+                conv_split_cont   = -1;
+            }
+            if (conv_cols_skip > 0) {
+                i += conv_cols_skip;
                 continue;
             }
         }

@@ -4,6 +4,13 @@
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/presets.hpp"
 
+#include <climits>
+#include <cstdlib>
+#include <functional>
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+#    include <sycl/ext/intel/esimd.hpp>
+#endif
+
 static void norm_f32(const float* x, float* dst, const int ncols,
     const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel, const int64_t src_stride_sample,
     const int64_t dst_stride_col, const int64_t dst_stride_row, const int64_t dst_stride_channel, const int64_t dst_stride_sample,
@@ -742,6 +749,101 @@ void ggml_sycl_op_group_norm(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
     group_norm_f32_sycl(src0_dd, dst_dd, num_groups, eps, group_size, dst->src[0]->ne[0] * dst->src[0]->ne[1] * dst->src[0]->ne[2], main_stream, ctx.device);
 }
 
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+// GGML_SYCL_RMS_ROW=1: one ESIMD thread per row, for contiguous rows of 1,024 to 16,384 values (a multiple of 64)
+// that start at 16-byte boundaries. Source and destination may be the same memory.
+// The value is the smallest number of rows of a call that takes this kernel (1 = every call): for a few rows the
+// standard kernel is faster (4 rows of 2,560: 11 us against 44 us).
+static int64_t rms_norm_row_min(void) {
+    static const int64_t n = [] {
+        const char * e = getenv("GGML_SYCL_RMS_ROW");
+        return e != nullptr ? (int64_t) atoll(e) : (int64_t) 0;
+    }();
+    return n;
+}
+static bool rms_norm_row_on(int64_t rows) {
+    const int64_t n = rms_norm_row_min();
+    return n > 0 && rows >= n;
+}
+
+// do_mul: the row is also multiplied by a weight row, (x * scale) * w, as the fused RMS_NORM + MUL does
+template <bool do_mul>
+static void rms_norm_rows_esimd(const float * x, float * dst, const int ncols, const int nrows, const int nchannels,
+                                const int nsamples, const int64_t ss1, const int64_t ss2, const int64_t ss3,
+                                const int64_t ds1, const int64_t ds2, const int64_t ds3, const float eps,
+                                queue_ptr stream, const float * mul = nullptr, const int64_t ms1 = 0,
+                                const int64_t ms2 = 0, const int64_t ms3 = 0, const int mul_nrows = 1,
+                                const int mul_nchannels = 1, const int mul_nsamples = 1) {
+    const uint32_t mnr = (uint32_t) mul_nrows;
+    const uint32_t mnc = (uint32_t) mul_nchannels;
+    const uint32_t mns = (uint32_t) mul_nsamples;
+    const size_t   n_total = (size_t) nrows * (size_t) nchannels * (size_t) nsamples;
+    const size_t   n_pad   = (n_total + 15) / 16 * 16;
+    const uint32_t nr      = (uint32_t) nrows;
+    const uint32_t nc      = (uint32_t) nchannels;
+    stream->parallel_for(sycl::nd_range<1>(sycl::range<1>(n_pad), sycl::range<1>(16)),
+                         [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                             using namespace sycl::ext::intel::esimd;
+                             const size_t g = it.get_global_id(0);
+                             if (g >= n_total) {
+                                 return;
+                             }
+                             const uint32_t r       = (uint32_t) g;
+                             const uint32_t q       = r / nr;
+                             const int64_t  row     = r - q * nr;
+                             const uint32_t smp     = q / nc;
+                             const int64_t  channel = q - smp * nc;
+                             const int64_t  sample  = smp;
+
+                             const float * xr = x + sample * ss3 + channel * ss2 + row * ss1;
+                             float *       dr = dst + sample * ds3 + channel * ds2 + row * ds1;
+                             const float * mr = mul;
+                             if constexpr (do_mul) {
+                                 mr = mul + (int64_t) (smp % mns) * ms3 + (int64_t) ((uint32_t) channel % mnc) * ms2 +
+                                      (int64_t) ((uint32_t) row % mnr) * ms1;
+                             }
+
+                             simd<float, 16> a0(0.0f);
+                             simd<float, 16> a1(0.0f);
+                             simd<float, 16> a2(0.0f);
+                             simd<float, 16> a3(0.0f);
+                             for (int i = 0; i < ncols; i += 64) {
+                                 const simd<float, 16> v0 = block_load<float, 16>(xr + i);
+                                 const simd<float, 16> v1 = block_load<float, 16>(xr + i + 16);
+                                 const simd<float, 16> v2 = block_load<float, 16>(xr + i + 32);
+                                 const simd<float, 16> v3 = block_load<float, 16>(xr + i + 48);
+                                 a0 += v0 * v0;
+                                 a1 += v1 * v1;
+                                 a2 += v2 * v2;
+                                 a3 += v3 * v3;
+                             }
+                             const simd<float, 16> a     = (a0 + a1) + (a2 + a3);
+                             const float           sum   = reduce<float>(a, std::plus<>());
+                             const float           mean  = sum / ncols;
+                             const simd<float, 1>  root  = sqrt_ieee<float, 1>(simd<float, 1>(mean + eps));
+                             const simd<float, 1>  inv   = div_ieee<float, 1, float>(simd<float, 1>(1.0f), root);
+                             const float           scale = inv[0];
+                             for (int i = 0; i < ncols; i += 64) {
+                                 const simd<float, 16> v0 = block_load<float, 16>(xr + i);
+                                 const simd<float, 16> v1 = block_load<float, 16>(xr + i + 16);
+                                 const simd<float, 16> v2 = block_load<float, 16>(xr + i + 32);
+                                 const simd<float, 16> v3 = block_load<float, 16>(xr + i + 48);
+                                 if constexpr (do_mul) {
+                                     block_store<float, 16>(dr + i, (v0 * scale) * block_load<float, 16>(mr + i));
+                                     block_store<float, 16>(dr + i + 16, (v1 * scale) * block_load<float, 16>(mr + i + 16));
+                                     block_store<float, 16>(dr + i + 32, (v2 * scale) * block_load<float, 16>(mr + i + 32));
+                                     block_store<float, 16>(dr + i + 48, (v3 * scale) * block_load<float, 16>(mr + i + 48));
+                                 } else {
+                                     block_store<float, 16>(dr + i, v0 * scale);
+                                     block_store<float, 16>(dr + i + 16, v1 * scale);
+                                     block_store<float, 16>(dr + i + 32, v2 * scale);
+                                     block_store<float, 16>(dr + i + 48, v3 * scale);
+                                 }
+                             }
+                         });
+}
+#endif
+
 void ggml_sycl_op_rms_norm(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 
     const ggml_tensor * src0 = dst->src[0];
@@ -770,6 +872,16 @@ void ggml_sycl_op_rms_norm(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int64_t ds1 = nb1 / tdst;
     const int64_t ds2 = nb2 / tdst;
     const int64_t ds3 = nb3 / tdst;
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    if (rms_norm_row_on(ne01 * ne02 * ne03) && g_ggml_sycl_enable_esimd && ne00 >= 1024 && ne00 <= 16384 && ne00 % 64 == 0 && ss0 == 1 &&
+        ds0 == 1 && (uintptr_t) src0_dd % 16 == 0 && (uintptr_t) dst_dd % 16 == 0 && ss1 % 4 == 0 && ss2 % 4 == 0 &&
+        ss3 % 4 == 0 && ds1 % 4 == 0 && ds2 % 4 == 0 && ds3 % 4 == 0 && ne01 >= 1 && ne02 >= 1 && ne03 >= 1 &&
+        ne01 * ne02 * ne03 < INT32_MAX) {
+        rms_norm_rows_esimd<false>(src0_dd, dst_dd, (int) ne00, (int) ne01, (int) ne02, (int) ne03, ss1, ss2, ss3, ds1, ds2,
+                                   ds3, eps, main_stream);
+        return;
+    }
+#endif
     rms_norm_f32_sycl(src0_dd, dst_dd, ne00, ne01, ne02, ne03,
         ss0, ss1, ss2, ss3, ds0, ds1, ds2, ds3, eps, main_stream, ctx.device);
 }
@@ -869,6 +981,19 @@ void ggml_sycl_op_rms_norm_fused(ggml_backend_sycl_context & ctx, ggml_tensor * 
     const int mul_nchannels = mul_src->ne[2];
     const int mul_nsamples  = mul_src->ne[3];
 
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    if (rms_norm_row_on(ne01 * ne02 * ne03) && g_ggml_sycl_enable_esimd && ne00 >= 1024 && ne00 <= 16384 && ne00 % 64 == 0 && s00 == 1 &&
+        d00 == 1 && mul_src->type == GGML_TYPE_F32 && mul_src->ne[0] == ne00 && (uintptr_t) src0_dd % 16 == 0 &&
+        (uintptr_t) dst_dd % 16 == 0 && (uintptr_t) mul_dd % 16 == 0 && s01 % 4 == 0 && s02 % 4 == 0 && s03 % 4 == 0 &&
+        d01 % 4 == 0 && d02 % 4 == 0 && d03 % 4 == 0 && mul_s01 % 4 == 0 && mul_s02 % 4 == 0 && mul_s03 % 4 == 0 &&
+        ne01 >= 1 && ne02 >= 1 && ne03 >= 1 && ne01 * ne02 * ne03 < INT32_MAX && mul_nrows >= 1 && mul_nchannels >= 1 &&
+        mul_nsamples >= 1) {
+        rms_norm_rows_esimd<true>(src0_dd, dst_dd, (int) ne00, (int) ne01, (int) ne02, (int) ne03, s01, s02, s03, d01, d02,
+                                  d03, eps, main_stream, mul_dd, mul_s01, mul_s02, mul_s03, mul_nrows, mul_nchannels,
+                                  mul_nsamples);
+        return;
+    }
+#endif
     rms_norm_mul_f32_sycl(src0_dd, mul_dd, dst_dd, ne00, ne01, ne02, ne03,
         s00, s01, s02, s03, d00, d01, d02, d03,
         mul_s01, mul_s02, mul_s03, mul_nrows, mul_nchannels, mul_nsamples, eps, main_stream, ctx.device);

@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "gated_delta_net.hpp"
 #include <cmath>
+#include <utility>
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
 #    include <sycl/ext/intel/esimd.hpp>
@@ -98,6 +99,225 @@ struct gdn_replay_args {
     int64_t         st2[4]; // token stride in floats
     int64_t         st3[4]; // seq stride in floats
 };
+
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+// GGML_SYCL_GDN_ESIMD_REPLAY=N: a ubatch of at least N tokens that comes with replay arguments (rs replay) takes the
+// ESIMD kernel too. 0 or unset: off, such a ubatch runs the sub-group kernel below.
+static int ggml_sycl_gdn_esimd_replay_min() {
+    static const int n = [] {
+        const char * e = getenv("GGML_SYCL_GDN_ESIMD_REPLAY");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    return n;
+}
+
+// launch_gated_delta_net_esimd with the replay prologue: each state column first runs the pending tokens of its
+// sequence (the same update, without attention output), then the new tokens, and writes the final state. Only for
+// ubatches that are not kept pending (keep = 0) and whose input stores are not fused into the op; K = 1.
+static void launch_gated_delta_net_esimd_replay(const float *           q,
+                                                const float *           k,
+                                                const float *           v,
+                                                const float *           g,
+                                                const float *           beta,
+                                                const float *           curr_state,
+                                                float *                 dst,
+                                                float *                 state,
+                                                int64_t                 H,
+                                                int64_t                 n_tokens,
+                                                int64_t                 n_seqs,
+                                                int64_t                 sq1,
+                                                int64_t                 sq2,
+                                                int64_t                 sq3,
+                                                int64_t                 sk1,
+                                                int64_t                 sk2,
+                                                int64_t                 sk3,
+                                                int64_t                 sv1,
+                                                int64_t                 sv2,
+                                                int64_t                 sv3,
+                                                int64_t                 sb1,
+                                                int64_t                 sb2,
+                                                int64_t                 sb3,
+                                                int64_t                 neqk1,
+                                                int64_t                 rq3,
+                                                float                   scale,
+                                                const gdn_replay_args & rep,
+                                                dpct::queue_ptr         stream) {
+    constexpr int   S_v    = 128;
+    const float *   pk     = rep.pk;
+    const float *   pv     = rep.pv;
+    const float *   pgb    = rep.pgb;
+    const int32_t * n_rep  = rep.n_rep;
+    const int64_t   pk1    = rep.sk1, pk2 = rep.sk2, pk3 = rep.sk3;
+    const int64_t   pv1    = rep.sv1, pv2 = rep.sv2, pv3 = rep.sv3;
+    const int64_t   pg1    = rep.sg1, pg2 = rep.sg2, pg3 = rep.sg3;
+    const int       n_pend = rep.n_pend;
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>((size_t) n_seqs, (size_t) H, S_v), sycl::range<3>(1, 1, 16)),
+        [=](sycl::nd_item<3> it) [[intel::sycl_explicit_simd]] {
+            using namespace sycl::ext::intel::esimd;
+            const int col      = it.get_global_id(2);
+            const int h_idx    = it.get_group(1);
+            const int sequence = it.get_group(0);
+            const int iq1      = h_idx % (int) neqk1;
+            const int iq3      = sequence / (int) rq3;
+
+            const int64_t    head      = sequence * H + h_idx;
+            simd<float, S_v> s         = block_load<float, S_v>(curr_state + head * S_v * S_v + col * S_v);
+            float *          state_col = state + head * S_v * S_v + col * S_v;
+            float *          attn      = dst + (sequence * n_tokens * H + h_idx) * S_v + col;
+
+            // the pending tokens: kv = S^T k, delta = (v - g kv) beta, S = g S + k delta
+            const int     n_r = n_rep[sequence];
+            const int64_t pgo = sequence * pg3 + h_idx * pg1;
+            for (int t = 0; t < n_r; ++t) {
+                const simd<float, S_v> k_t      = block_load<float, S_v>(pk + sequence * pk3 + t * pk2 + iq1 * pk1);
+                const float            v_val    = pv[sequence * pv3 + t * pv2 + h_idx * pv1 + col];
+                const float            g_val    = exp(pgb[pgo + t * pg2]);
+                const float            beta_val = pgb[pgo + (n_pend + t) * pg2];
+
+                const float kv    = reduce<float>(s * k_t, std::plus<>());
+                const float delta = (v_val - g_val * kv) * beta_val;
+                s                 = g_val * s + k_t * delta;
+            }
+
+            for (int t = 0; t < n_tokens; ++t) {
+                const simd<float, S_v> q_t      = block_load<float, S_v>(q + iq3 * sq3 + t * sq2 + iq1 * sq1);
+                const simd<float, S_v> k_t      = block_load<float, S_v>(k + iq3 * sk3 + t * sk2 + iq1 * sk1);
+                const float            v_val    = v[sequence * sv3 + t * sv2 + h_idx * sv1 + col];
+                const int64_t          gb       = sequence * sb3 + t * sb2 + h_idx * sb1;
+                const float            g_val    = exp(g[gb]);
+                const float            beta_val = beta[gb];
+
+                // kv = S^T k, delta = (v - g kv) beta, S = g S + k delta, attn = S^T q
+                const float kv              = reduce<float>(s * k_t, std::plus<>());
+                const float delta           = (v_val - g_val * kv) * beta_val;
+                s                           = g_val * s + k_t * delta;
+                attn[(int64_t) t * S_v * H] = reduce<float>(s * q_t, std::plus<>()) * scale;
+            }
+            block_store<float, S_v>(state_col, s);
+        });
+}
+
+// GGML_SYCL_GDN_ESIMD_COLS=C (4, 8 or 16): state columns per thread of the kernel below; 1 or unset: the kernel above
+static int ggml_sycl_gdn_esimd_cols() {
+    static const int n = [] {
+        const char * e = getenv("GGML_SYCL_GDN_ESIMD_COLS");
+        const int    c = e != nullptr ? atoi(e) : 1;
+        return c == 4 || c == 8 || c == 16 ? c : 1;
+    }();
+    return n;
+}
+
+// f(std::integral_constant<int, c>) for c in [0, C): the column index picks registers, so it is a compile-time constant
+template <typename F, std::size_t... I>
+ESIMD_INLINE void gdn_for_cols(F && f, std::index_sequence<I...>) {
+    (f(std::integral_constant<int, (int) I>{}), ...);
+}
+
+// launch_gated_delta_net_esimd_replay with C state columns per thread: the q and k rows, the gate and beta of a token
+// are loaded once for the C columns, v and the attention values as one C-wide load and store.
+template <int C>
+static void launch_gated_delta_net_esimd_replay_cols(const float *           q,
+                                                     const float *           k,
+                                                     const float *           v,
+                                                     const float *           g,
+                                                     const float *           beta,
+                                                     const float *           curr_state,
+                                                     float *                 dst,
+                                                     float *                 state,
+                                                     int64_t                 H,
+                                                     int64_t                 n_tokens,
+                                                     int64_t                 n_seqs,
+                                                     int64_t                 sq1,
+                                                     int64_t                 sq2,
+                                                     int64_t                 sq3,
+                                                     int64_t                 sk1,
+                                                     int64_t                 sk2,
+                                                     int64_t                 sk3,
+                                                     int64_t                 sv1,
+                                                     int64_t                 sv2,
+                                                     int64_t                 sv3,
+                                                     int64_t                 sb1,
+                                                     int64_t                 sb2,
+                                                     int64_t                 sb3,
+                                                     int64_t                 neqk1,
+                                                     int64_t                 rq3,
+                                                     float                   scale,
+                                                     const gdn_replay_args & rep,
+                                                     dpct::queue_ptr         stream) {
+    constexpr int   S_v    = 128;
+    const float *   pk     = rep.pk;
+    const float *   pv     = rep.pv;
+    const float *   pgb    = rep.pgb;
+    const int32_t * n_rep  = rep.n_rep;
+    const int64_t   pk1    = rep.sk1, pk2 = rep.sk2, pk3 = rep.sk3;
+    const int64_t   pv1    = rep.sv1, pv2 = rep.sv2, pv3 = rep.sv3;
+    const int64_t   pg1    = rep.sg1, pg2 = rep.sg2, pg3 = rep.sg3;
+    const int       n_pend = rep.n_pend;
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>((size_t) n_seqs, (size_t) H, S_v / C), sycl::range<3>(1, 1, S_v / C >= 16 ? 16 : S_v / C)),
+        [=](sycl::nd_item<3> it) [[intel::sycl_explicit_simd]] {
+            using namespace sycl::ext::intel::esimd;
+            const int col0     = it.get_global_id(2) * C;
+            const int h_idx    = it.get_group(1);
+            const int sequence = it.get_group(0);
+            const int iq1      = h_idx % (int) neqk1;
+            const int iq3      = sequence / (int) rq3;
+
+            const int64_t    head      = sequence * H + h_idx;
+            const float *    state_in  = curr_state + head * S_v * S_v + col0 * S_v;
+            float *          state_col = state + head * S_v * S_v + col0 * S_v;
+            float *          attn      = dst + (sequence * n_tokens * H + h_idx) * S_v + col0;
+            simd<float, S_v> s[C];
+            gdn_for_cols([&](auto cc) SYCL_ESIMD_FUNCTION {
+                constexpr int c = decltype(cc)::value;
+                s[c]            = block_load<float, S_v>(state_in + c * S_v);
+            }, std::make_index_sequence<C>{});
+
+            // the pending tokens: kv = S^T k, delta = (v - g kv) beta, S = g S + k delta
+            const int     n_r = n_rep[sequence];
+            const int64_t pgo = sequence * pg3 + h_idx * pg1;
+            for (int t = 0; t < n_r; ++t) {
+                const simd<float, S_v> k_t      = block_load<float, S_v>(pk + sequence * pk3 + t * pk2 + iq1 * pk1);
+                const simd<float, C>   v_t      = block_load<float, C>(pv + sequence * pv3 + t * pv2 + h_idx * pv1 + col0);
+                const float            g_val    = exp(pgb[pgo + t * pg2]);
+                const float            beta_val = pgb[pgo + (n_pend + t) * pg2];
+                gdn_for_cols([&](auto cc) SYCL_ESIMD_FUNCTION {
+                    constexpr int c     = decltype(cc)::value;
+                    const float   v_val = v_t[c];
+                    const float   kv    = reduce<float>(s[c] * k_t, std::plus<>());
+                    const float   delta = (v_val - g_val * kv) * beta_val;
+                    s[c]                = g_val * s[c] + k_t * delta;
+                }, std::make_index_sequence<C>{});
+            }
+
+            for (int t = 0; t < n_tokens; ++t) {
+                const simd<float, S_v> q_t      = block_load<float, S_v>(q + iq3 * sq3 + t * sq2 + iq1 * sq1);
+                const simd<float, S_v> k_t      = block_load<float, S_v>(k + iq3 * sk3 + t * sk2 + iq1 * sk1);
+                const simd<float, C>   v_t      = block_load<float, C>(v + sequence * sv3 + t * sv2 + h_idx * sv1 + col0);
+                const int64_t          gb       = sequence * sb3 + t * sb2 + h_idx * sb1;
+                const float            g_val    = exp(g[gb]);
+                const float            beta_val = beta[gb];
+
+                // kv = S^T k, delta = (v - g kv) beta, S = g S + k delta, attn = S^T q
+                simd<float, C> out;
+                gdn_for_cols([&](auto cc) SYCL_ESIMD_FUNCTION {
+                    constexpr int c     = decltype(cc)::value;
+                    const float   v_val = v_t[c];
+                    const float   kv    = reduce<float>(s[c] * k_t, std::plus<>());
+                    const float   delta = (v_val - g_val * kv) * beta_val;
+                    s[c]                = g_val * s[c] + k_t * delta;
+                    out[c]              = reduce<float>(s[c] * q_t, std::plus<>()) * scale;
+                }, std::make_index_sequence<C>{});
+                block_store<float, C>(attn + (int64_t) t * S_v * H, out);
+            }
+            gdn_for_cols([&](auto cc) SYCL_ESIMD_FUNCTION {
+                constexpr int c = decltype(cc)::value;
+                block_store<float, S_v>(state_col + c * S_v, s[c]);
+            }, std::make_index_sequence<C>{});
+        });
+}
+#endif
 
 // C is the number of state columns per warp: a token's q/k shard is loaded once and shared by these columns.
 template <int S_v, int C, bool KDA, bool keep_rs_t, bool replay>
@@ -595,6 +815,28 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
             rep.st3[i] = cache != nullptr ? cache->in_nb3[i] : 0;
         }
     }
+
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    if (src_pk != nullptr && !kda && S_v == 128 && g_ggml_sycl_enable_esimd && K == 1 && !rep.keep && rep.st[0] == nullptr &&
+        ggml_sycl_gdn_esimd_replay_min() > 0 && n_tokens >= ggml_sycl_gdn_esimd_replay_min() && (uintptr_t) state_d % 16 == 0) {
+#define GDN_ESIMD_COLS(C)                                                                                               \
+    launch_gated_delta_net_esimd_replay_cols<C>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, \
+                                                sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,      \
+                                                scale, rep, stream)
+        // the C-wide stores of the attention values need 16-byte alignment
+        const int cols = (uintptr_t) dst_d % 16 == 0 ? ggml_sycl_gdn_esimd_cols() : 1;
+        switch (cols) {
+            case 4:  GDN_ESIMD_COLS(4);  return;
+            case 8:  GDN_ESIMD_COLS(8);  return;
+            case 16: GDN_ESIMD_COLS(16); return;
+            default: break;
+        }
+#undef GDN_ESIMD_COLS
+        launch_gated_delta_net_esimd_replay(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3,
+                                            sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, rep, stream);
+        return;
+    }
+#endif
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     if (src_pk == nullptr && !kda && S_v == 128 && g_ggml_sycl_enable_esimd && state_slot_stride % 4 == 0 && (uintptr_t) state_d % 16 == 0) {

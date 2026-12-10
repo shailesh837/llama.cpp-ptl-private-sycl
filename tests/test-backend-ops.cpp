@@ -6283,6 +6283,127 @@ struct test_gated_delta_net_replay : public test_case {
     }
 };
 
+// GGML_OP_CONT(transpose) + GGML_OP_SSM_CONV [+ ADD] [+ SiLU]: the conv input as rs replay builds it, channels first
+struct test_ssm_conv_cols : public test_case {
+    const int64_t channels;
+    const int64_t n_t;
+    const int64_t n_seqs;
+    const int     tail; // 0: conv only, 1: + silu, 2: + bias + silu
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SSM_CONV_COLS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(channels, n_t, n_seqs, tail);
+    }
+
+    test_ssm_conv_cols(int64_t channels = 64, int64_t n_t = 40, int64_t n_seqs = 1, int tail = 0)
+        : channels(channels), n_t(n_t), n_seqs(n_seqs), tail(tail) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cols = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, channels, 3 + n_t, n_seqs);
+        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, channels);
+        ggml_tensor * out  = ggml_ssm_conv(ctx, ggml_cont(ctx, ggml_transpose(ctx, cols)), w);
+        if (tail == 2) {
+            ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels);
+            out = ggml_add(ctx, out, bias);
+        }
+        if (tail >= 1) {
+            out = ggml_silu(ctx, out);
+        }
+        return out;
+    }
+};
+
+// the conv of rs replay with its concat and state store (GGML_SYCL_CONV_COLS=2): cols = concat(history columns, new
+// tokens), the conv from cont(transpose(cols)), the last three columns of cols copied into the state
+struct test_ssm_conv_replay : public test_case {
+    const int64_t channels;
+    const int64_t n_t;
+    const int64_t n_seqs;
+    const int     tail; // 1: + silu, 2: + bias + silu
+    const bool    hold; // the conv's sources are read again after it, so their memory stays theirs
+    const bool    wide; // the new tokens are the first values of wider columns (a view), as in Qwen4
+
+    static constexpr int64_t n_hist = 6;
+
+    ggml_tensor * cpy_node = nullptr;
+    ggml_tensor * out_node = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SSM_CONV_REPLAY";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { cpy_node, out_node }; }
+
+    std::string vars() override {
+        return VARS_TO_STR6(channels, n_t, n_seqs, tail, hold, wide);
+    }
+
+    test_ssm_conv_replay(int64_t channels = 64, int64_t n_t = 40, int64_t n_seqs = 1, int tail = 1, bool hold = true,
+                         bool wide = false)
+        : channels(channels), n_t(n_t), n_seqs(n_seqs), tail(tail), hold(hold), wide(wide) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * hist_all = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, channels, n_hist, n_seqs);
+        ggml_tensor * win      = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, n_seqs);
+        ggml_tensor * x_in     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, wide ? channels + channels / 2 : channels, n_t, n_seqs);
+        ggml_tensor * w        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, channels);
+        ggml_tensor * state    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, channels, n_hist, n_seqs);
+        ggml_set_name(win, "win");
+        ggml_set_name(state, "state");
+
+        ggml_tensor * x_all = ggml_scale(ctx, x_in, 0.5f);
+        ggml_tensor * x     = wide ? ggml_view_3d(ctx, x_all, channels, n_t, n_seqs, x_all->nb[1], x_all->nb[2], 0) : x_all;
+        ggml_tensor * hist = ggml_get_rows(ctx, hist_all, win);
+        ggml_tensor * cols = ggml_concat(ctx, hist, x, 1);
+
+        ggml_tensor * tail_v = ggml_view_3d(ctx, cols, channels, 3, n_seqs, cols->nb[1], cols->nb[2], n_t * cols->nb[1]);
+        ggml_tensor * dst_v  = ggml_view_3d(ctx, state, channels, 3, n_seqs, state->nb[1], state->nb[2], 2 * state->nb[1]);
+        ggml_tensor * cpy    = ggml_cpy(ctx, tail_v, dst_v);
+        ggml_set_name(cpy, "conv_state_cpy");
+        cpy_node = cpy;
+
+        ggml_tensor * out = ggml_ssm_conv(ctx, ggml_cont(ctx, ggml_transpose(ctx, cols)), w);
+        if (tail == 2) {
+            ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels);
+            out = ggml_add(ctx, out, bias);
+        }
+        out = ggml_silu(ctx, out);
+        ggml_set_name(out, "conv_out");
+        ggml_set_output(out);
+        out_node = out;
+
+        // the copy first, as build_conv_state_replay expands it before the conv
+        ggml_tensor * res = ggml_add(ctx, ggml_sum(ctx, cpy), ggml_sum(ctx, out));
+        if (hold) {
+            res = ggml_add(ctx, res, ggml_add(ctx, ggml_sum(ctx, x_all), ggml_sum(ctx, hist)));
+        }
+        return res;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "win") == 0) {
+                std::vector<int32_t> ids(3 * n_seqs);
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    ids[i] = (int32_t) ((2 * i + 1) % n_hist);
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
@@ -12491,6 +12612,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 300));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 300, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 300, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
     for (int64_t n_embd : {96, 256}) {
@@ -12605,6 +12729,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // narrow rows (GGML_SYCL_GETROWS_NARROW)
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, 4, 1024, 5000, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 1024, 512, 37, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 3, 64, 40, 3, 2, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 16, 9, 7, 2, 3, true));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 4, 8, 6, 2, 1, false, true, 3));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, 2, 8, 6, 2, 1, true, true, 5));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 256, 8, 2, 1, 1, false, true, 3));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 256, 8, 2, 1, 1, false, true, 3));
     for (int n : { 31, 33, 64, 128, 256 }) {
@@ -12756,6 +12887,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // im2col 1D
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {3000, 128, 1, 1}, {3, 128, 1280, 1}, 1, 0, 1, 0, 1, 0, false));
+    // a depthwise dilated conv with the channels on the batch axis (GGML_SYCL_IM2COL_FLAT)
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {309, 1, 512, 1}, {4, 1, 1, 1}, 1, 0, 0, 0, 3, 0, false));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {40, 2, 96, 1}, {3, 2, 1, 1}, 2, 0, 1, 0, 2, 0, false));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {20, 9, 2, 5}, {2, 3, 2, 1}, 1, 2, 1, 1, 2, 1, true));
     // deepseek4v / deepseek41v aligner: 3x3 stride-3 unfold (F.unfold == im2col)
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {48, 33, 1024, 1}, {3, 3, 1024, 1}, 3, 3, 0, 0, 1, 1, true));
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F32, {3000, 128, 1, 1}, {3, 128, 1280, 1}, 1, 0, 1, 0, 1, 0, false));
@@ -13509,6 +13644,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // in-place tests
+    // long rows with the weight multiply (GGML_SYCL_RMS_ROW)
+    test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {2048, 4, 300, 1}, 1e-6f, false, false, false, false, 1, GGML_TYPE_COUNT, GGML_TYPE_COUNT, false, false));
+    test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {2048, 4, 33, 1}, 1e-6f, false, false, false, false, 0, GGML_TYPE_COUNT, GGML_TYPE_COUNT, false, false));
+    test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {1024, 3, 5, 2}, 1e-5f, false, false, false, false, 0, GGML_TYPE_COUNT, GGML_TYPE_COUNT, true, false));
+    test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {4096, 7, 2, 1}, 1e-6f, false, false, false, false, 0));
+    // long rows (GGML_SYCL_RMS_ROW)
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {2048, 4, 300, 1}));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {1024, 3, 5, 2}));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {4096, 7, 1, 1}));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {16384, 1, 2, 1}));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {2048, 4, 33, 1}, false, 1e-6f, true));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {2048, 5, 4, 3}, true));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {2112, 5, 4, 1}, false, 1e-5f));
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 5, 4, 3}, false, 1e-6f, true));
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_BF16, {64, 5, 4, 3}, false, 1e-6f, true));
     // shapes below exceed the CUDA gridDim.y/gridDim.z limit of 65535 (#27901)
@@ -15893,6 +16041,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
+    test_cases.emplace_back(new test_moe_reduce(2048, 8, 300));
+    test_cases.emplace_back(new test_moe_reduce(96, 7, 40));
+    test_cases.emplace_back(new test_moe_reduce(64, 8, 1));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
@@ -15912,6 +16063,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 3, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  513, 2, 2, false, 8, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2048, 1, 3, false, 4, false));
+    // the conv input as rs replay builds it (GGML_SYCL_CONV_COLS)
+    for (int tail : { 0, 1, 2 }) {
+        test_cases.emplace_back(new test_ssm_conv_cols(  64,    1, 1, tail));
+        test_cases.emplace_back(new test_ssm_conv_cols(  96,   40, 3, tail));
+        test_cases.emplace_back(new test_ssm_conv_cols(8192,  300, 1, tail));
+        test_cases.emplace_back(new test_ssm_conv_cols(3328,  515, 2, tail));
+    }
+    // the same with the concat and the state store around it (GGML_SYCL_CONV_COLS=2)
+    for (int tail : { 1, 2 }) {
+        for (bool hold : { true, false }) {
+            test_cases.emplace_back(new test_ssm_conv_replay(  64,    3, 1, tail, hold));
+            test_cases.emplace_back(new test_ssm_conv_replay(  96,   41, 3, tail, hold));
+            test_cases.emplace_back(new test_ssm_conv_replay(8192,  300, 1, tail, hold));
+            test_cases.emplace_back(new test_ssm_conv_replay(3328,  515, 2, tail, hold));
+            test_cases.emplace_back(new test_ssm_conv_replay(  96,   41, 3, tail, hold, true));
+            test_cases.emplace_back(new test_ssm_conv_replay(8192,  300, 1, tail, hold, true));
+        }
+    }
+    // dense multiplies with a wide src1 (GGML_SYCL_DENSE_BF16)
+    for (ggml_type ty : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_mul_mat(ty, GGML_TYPE_F32, 512,  300, 256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(ty, GGML_TYPE_F32, 260, 2044, 512, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2044, 1, 1, false, 8, false));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2044, 1, 2, false, 8, false));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  300, 3, 1, false, 8, false));
     // RDNA3 needs at least 4096 tokens for the chunked kernel.
     test_cases.emplace_back(new test_gated_delta_net_replay( 4, 128, 4097, 2, 1, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));
@@ -16723,6 +16900,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Examples from granite-4.0-h-1b/ggml-model-Q8_0.gguf
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1})); // prefill
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {937, 8192, 1, 1}, {4, 8192, 1, 1})); // prefill
+    test_cases.emplace_back(new test_ssm_conv_cols(8192, 2044, 1, 0));
+    test_cases.emplace_back(new test_ssm_conv_cols(8192, 2044, 1, 1));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1})); // generate
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1}, true));  // prefill
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1}, true));  // generate
@@ -16761,6 +16940,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 256, 1)); // PP-256
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 512, 1)); // PP-512
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1024, 1)); // PP-1024
+
+    // shapes of a 2,044-token prompt batch of Qwen4-35B-A3B
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {2048, 4, 2044, 1}));
+    test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {2048, 4, 2044, 1}, 1e-6f, false, false, false, false, 1, GGML_TYPE_COUNT, GGML_TYPE_COUNT, false, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, 4, 1024, 1046528, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 1024, 512, 2044, 1, false));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 2044));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 2044, true));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {2053, 1, 8192, 1}, {4, 1, 1, 1}, 1, 0, 0, 0, 3, 0, false));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 2044, 1));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 508, 1));
+    for (ggml_type ty : {GGML_TYPE_Q6_K, GGML_TYPE_BF16, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_mul_mat(ty, GGML_TYPE_F32, 12288, 2044, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(ty, GGML_TYPE_F32,  2048, 2044, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(ty, GGML_TYPE_F32,   260, 2044, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(ty, GGML_TYPE_F32,  8192, 2044,  256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(ty, GGML_TYPE_F32,  8192, 2044, 2048, {1, 1}, {1, 1}));
+    }
+    for (ggml_type ty : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mul_mat_id(ty, GGML_TYPE_F32, 256, 8, false,  512, 2044, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(ty, GGML_TYPE_F32, 256, 8, false, 2048, 2044,  512));
+    }
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {2047, 8192, 1, 1}, {4, 8192, 1, 1}));
     // MMA-eligible prefill sweep (16 heads, d=128, K=1): Vulkan cm2 vs CUDA MMA
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 64, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 128, 1));
@@ -16793,6 +16995,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   1, 1, 3, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, true));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 512, 1, 3, false, 4, false));
+    // a 2,044-token prompt batch of Qwen4-35B-A3B with rs replay
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2044, 1, 1, false, 8, false));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2044, 1, 2, false, 8, false));
 
     // shapes of an 82,000-token context with the sparse attention of Qwen3.8 / Qwen4 (pooled keys, 4 indexer heads)
     for (int nb : { 6, 2048 }) {

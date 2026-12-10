@@ -344,6 +344,52 @@ inline void ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor *
     }
 }
 
+// GGML_SYCL_CONV_COLS: the conv of d_conv = 4 straight from the channels-first columns cols = [d_inner, 3 + n_t, n_s]
+// that cont(transpose(cols)) would turn into conv->src[0]. cols and the output have the same layout (channel
+// fastest), so loads and stores are contiguous without a transpose. add (a channel bias) and silu_dst as in
+// ggml_sycl_ssm_conv_fused; the sum is formed in the order of ssm_conv_element.
+void ggml_sycl_ssm_conv_cols(ggml_backend_sycl_context & ctx, const ggml_tensor * cols, ggml_tensor * conv,
+                             ggml_tensor * add, ggml_tensor * silu_dst) {
+    scope_op_debug_print scope_dbg_print(__func__, conv, /*num_src=*/2);
+    const ggml_tensor * w = conv->src[1];
+    GGML_ASSERT(cols->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && conv->type == GGML_TYPE_F32);
+    GGML_ASSERT(w->ne[0] == 4 && w->ne[1] == conv->ne[0] && cols->ne[0] == conv->ne[0] && cols->ne[1] == conv->ne[1] + 3);
+
+    const size_t  d_inner = (size_t) conv->ne[0];
+    const size_t  n_t     = (size_t) conv->ne[1];
+    const size_t  n_s     = (size_t) conv->ne[2];
+    const size_t  sc      = cols->nb[1] / sizeof(float); // one column of cols
+    const size_t  ss      = cols->nb[2] / sizeof(float);
+    const float * bias    = nullptr;
+    if (add != nullptr) {
+        const ggml_tensor * bias_t = (add->src[0] == conv) ? add->src[1] : add->src[0];
+        bias = static_cast<const float *>(bias_t->data);
+    }
+    const float * src        = static_cast<const float *>(cols->data);
+    const float * weights    = static_cast<const float *>(w->data);
+    float *       dst        = static_cast<float *>((silu_dst ? silu_dst : conv)->data);
+    const bool    apply_silu = silu_dst != nullptr;
+    GGML_ASSERT(src && weights && dst);
+
+    ctx.stream()->parallel_for(range<2>(n_s * n_t, d_inner), [=](id<2> ix) {
+        const size_t st  = ix[0];
+        const size_t c   = ix[1];
+        const size_t seq = st / n_t;
+        const size_t t   = st - seq * n_t;
+        const float * x  = src + seq * ss + t * sc + c;
+        const float * cw = weights + c * 4;
+        float sumf = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            sumf += x[i * sc] * cw[i];
+        }
+        if (bias != nullptr) {
+            sumf += bias[c];
+        }
+        dst[st * d_inner + c] = apply_silu ? op_silu(sumf) : sumf;
+    });
+}
+
 void ggml_sycl_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
     ggml_sycl_op_ssm_conv(ctx, dst);
@@ -648,4 +694,32 @@ void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_
                            bias, static_cast<float *>(m.silu->data), slots, d_inner, n_t, n_s, state->nb[0] / fs,
                            state->nb[1] / fs, state->nb[2] / fs, xt->nb[0] / fs, xt->nb[1] / fs, xt->nb[2] / fs,
                            m.cpy[0]->src[1]->nb[1] / fs);
+}
+
+// GGML_SYCL_CONV_COLS=2: the conv of rs replay without its concat. The first three columns of hist are the history,
+// x = [d_inner, n_t, n_s] the new tokens; the window kernel reads both where they are and writes no cache slot.
+void ggml_sycl_ssm_conv_split(ggml_backend_sycl_context & ctx, const ggml_tensor * hist, const ggml_tensor * x,
+                              ggml_tensor * conv, ggml_tensor * add, ggml_tensor * silu_dst) {
+    scope_op_debug_print scope_dbg_print(__func__, conv, /*num_src=*/2);
+    const ggml_tensor * w = conv->src[1];
+    GGML_ASSERT(silu_dst != nullptr && hist->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32);
+
+    const int d_inner = (int) conv->ne[0];
+    const int n_t     = (int) conv->ne[1];
+    const int n_s     = (int) conv->ne[2];
+    GGML_ASSERT(w->ne[0] == 4 && w->ne[1] == d_inner && hist->ne[0] == d_inner && hist->ne[1] >= 3 && hist->ne[2] == n_s &&
+                x->ne[0] == d_inner && x->ne[1] == n_t && x->ne[2] == n_s);
+
+    conv_window_slots slots = {};
+    const float *     bias  = nullptr;
+    if (add != nullptr) {
+        const ggml_tensor * bias_t = (add->src[0] == conv) ? add->src[1] : add->src[0];
+        bias = static_cast<const float *>(bias_t->data);
+    }
+
+    constexpr int64_t fs = sizeof(float);
+    kernel_ssm_conv_window(*ctx.stream(), static_cast<const float *>(hist->data), static_cast<const float *>(x->data),
+                           static_cast<const float *>(w->data), bias, static_cast<float *>(silu_dst->data), slots, d_inner,
+                           n_t, n_s, hist->nb[1] / fs, hist->nb[0] / fs, hist->nb[2] / fs, x->nb[1] / fs, x->nb[0] / fs,
+                           x->nb[2] / fs, 0);
 }

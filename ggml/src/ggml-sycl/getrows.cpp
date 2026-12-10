@@ -15,6 +15,7 @@
 #include "dequantize.hpp"
 #include "getrows.hpp"
 
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <type_traits>
@@ -465,6 +466,15 @@ static bool get_rows_sycl_wide_f32(const ggml_tensor *src0, const ggml_tensor *s
     return true;
 }
 
+// GGML_SYCL_GETROWS_NARROW=1: rows of at most 16 values, one work-item per row
+static bool get_rows_narrow_on(void) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_SYCL_GETROWS_NARROW");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 template <typename src0_t, typename dst_t>
 static void get_rows_sycl_float(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                 const ggml_tensor *src1, ggml_tensor *dst,
@@ -478,6 +488,33 @@ static void get_rows_sycl_float(ggml_backend_sycl_context & ctx, const ggml_tens
     }
 
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    if (get_rows_narrow_on() && ne00 >= 1 && ne00 <= 16 && ne10 >= 1 && ne11 * ne12 >= 1 && ne11 * ne12 < INT32_MAX) {
+        const size_t   e1  = nb1 / ggml_element_size(dst);
+        const size_t   e2  = nb2 / ggml_element_size(dst);
+        const size_t   e3  = nb3 / ggml_element_size(dst);
+        const size_t   f10 = nb10 / ggml_element_size(src1);
+        const size_t   f11 = nb11 / ggml_element_size(src1);
+        const size_t   f12 = nb12 / ggml_element_size(src1);
+        const int      n0  = (int) ne00;
+        const uint32_t n12 = (uint32_t) ne12;
+        // the same index arithmetic as k_get_rows_float
+        stream->parallel_for(sycl::range<2>((size_t) (ne11 * ne12), (size_t) ne10), [=](sycl::id<2> ix) {
+            const uint32_t g   = (uint32_t) ix[0];
+            const size_t   i10 = ix[1];
+            const uint32_t q   = g / n12;
+            const size_t   i11 = q;
+            const size_t   i12 = g - q * n12;
+            const int      i01 = src1_dd[i10*f10 + i11*f11 + i12*f12];
+
+            dst_t *        dst_row  = dst_dd + i10*e1 + i11*e2 + i12*e3;
+            const src0_t * src0_row = (const src0_t *) ((const char *) src0_dd + i01*nb01 + i11*nb02 + i12*nb03);
+            for (int i00 = 0; i00 < n0; ++i00) {
+                dst_row[i00] = src0_row[i00];
+            }
+        });
+        return;
+    }
 
     const sycl::range<3> block_dims(1, 1, SYCL_GET_ROWS_BLOCK_SIZE);
     const int block_num_x = (ne00 + SYCL_GET_ROWS_BLOCK_SIZE - 1) / SYCL_GET_ROWS_BLOCK_SIZE;

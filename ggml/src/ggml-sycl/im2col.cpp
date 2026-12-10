@@ -11,6 +11,8 @@
 //
 
 #include "im2col.hpp"
+#include <climits>
+#include <cstdlib>
 
 #define MAX_GRIDDIM_Z 65535
 
@@ -54,6 +56,16 @@ static  void im2col_kernel(
     GGML_UNUSED(KH);
 }
 
+// GGML_SYCL_IM2COL_FLAT=1: a small patch (IC*KH*KW <= 16) is copied by a plain 2-D range instead of one work-group
+// of IC*KH*KW work-items per output position
+static bool ggml_sycl_im2col_flat() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_SYCL_IM2COL_FLAT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
 template <typename T>
 static void im2col_sycl(const float *   x,
@@ -79,6 +91,33 @@ static void im2col_sycl(const float *   x,
     const int64_t num_blocks = (IC_KH_KW + SYCL_IM2COL_BLOCK_SIZE - 1) / SYCL_IM2COL_BLOCK_SIZE;
     const int64_t N_OH = N * OH;
     const int64_t KH_KW = KW*KH;
+    if (ggml_sycl_im2col_flat() && IC_KH_KW <= 16 && N_OH * OW > 0 && N_OH * OW < INT32_MAX && OW < INT32_MAX &&
+        OH < INT32_MAX) {
+        const uint32_t ow = (uint32_t) OW, oh = (uint32_t) OH, khkw = (uint32_t) KH_KW, kw = (uint32_t) KW;
+        const size_t   patch = (size_t) IC_KH_KW;
+        stream->parallel_for(sycl::range<2>((size_t) (N_OH * OW), patch), [=](sycl::id<2> ix) {
+            const uint32_t r   = (uint32_t) ix[0];
+            const uint32_t i   = (uint32_t) ix[1];
+            const uint32_t iz  = r / ow;
+            const uint32_t iow = r - iz * ow;
+            const uint32_t in  = iz / oh;
+            const uint32_t ioh = iz - in * oh;
+            const uint32_t iic = i / khkw;
+            const uint32_t rem = i - iic * khkw;
+            const uint32_t ikh = rem / kw;
+            const uint32_t ikw = rem - ikh * kw;
+
+            const int64_t iiw = (int64_t) iow * s0 + (int64_t) ikw * d0 - p0;
+            const int64_t iih = (int64_t) ioh * s1 + (int64_t) ikh * d1 - p1;
+            const size_t  od  = (size_t) r * patch + i;
+            if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
+                dst[od] = 0.0f;
+            } else {
+                dst[od] = x[(int64_t) iic * IC_IH_IW + (int64_t) in * IH_IW + iih * IW + iiw];
+            }
+        });
+        return;
+    }
     dpct::dim3    block_nums(num_blocks, OW, MIN(N_OH, MAX_GRIDDIM_Z));
     /*
     DPCT1049:73: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed.

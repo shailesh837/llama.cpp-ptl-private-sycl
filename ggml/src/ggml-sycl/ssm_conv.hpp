@@ -23,3 +23,9 @@ struct ggml_sycl_conv_window_match {
 // Purely structural, so graph_optimize and the compute loop see the same answer.
 bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_sycl_conv_window_match & m);
 void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_conv_window_match & m);
+
+// the conv straight from channels-first columns (GGML_SYCL_CONV_COLS, see ssm_conv.cpp)
+void ggml_sycl_ssm_conv_split(ggml_backend_sycl_context & ctx, const ggml_tensor * hist, const ggml_tensor * x,
+                              ggml_tensor * conv, ggml_tensor * add, ggml_tensor * silu_dst);
+void ggml_sycl_ssm_conv_cols(ggml_backend_sycl_context & ctx, const ggml_tensor * cols, ggml_tensor * conv,
+                             ggml_tensor * add, ggml_tensor * silu_dst);
